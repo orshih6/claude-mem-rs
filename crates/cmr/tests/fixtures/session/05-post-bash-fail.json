@@ -1,0 +1,1 @@
+{"session_id": "{{SESSION}}", "transcript_path": "{{TRANSCRIPT}}", "cwd": "{{CWD}}", "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": {"command": "cargo test login", "description": "Run the login tests"}, "error": "test login::times_out ... FAILED\nexpected timeout 30, got 5", "is_interrupt": false, "tool_use_id": "toolu_02BASH"}

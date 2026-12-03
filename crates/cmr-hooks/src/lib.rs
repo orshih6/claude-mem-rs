@@ -124,8 +124,12 @@ pub fn disabled_by_env(kind: HookKind) -> bool {
 /// Runs one hook. Never panics into the caller; any error gives the no-op
 /// output (and a line in `logs/hooks.log`).
 pub fn run(env: &HookEnv, kind: HookKind, stdin: &str) -> HookResult {
-    let raw: Value = match serde_json::from_str(stdin.trim()) {
-        Ok(v) => v,
+    let raw: Value = match serde_json::from_str::<Value>(stdin.trim()) {
+        Ok(v) if v.is_object() => v,
+        Ok(_) => {
+            env.log(&format!("{kind:?}: stdin is not a JSON object"));
+            return HookResult::noop(kind);
+        }
         Err(e) => {
             env.log(&format!("{kind:?}: stdin is not JSON: {e}"));
             return HookResult::noop(kind);

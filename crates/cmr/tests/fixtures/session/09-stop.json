@@ -1,0 +1,1 @@
+{"session_id": "{{SESSION}}", "transcript_path": "{{TRANSCRIPT}}", "cwd": "{{CWD}}", "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "The login timeout was 5 seconds; I raised it to 30 and the login tests pass now."}

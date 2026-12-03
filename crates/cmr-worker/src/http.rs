@@ -61,7 +61,6 @@ async fn auth(
     req: Request,
     next: Next,
 ) -> Response {
-    state.touch();
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
         let port = state.port.load(Ordering::SeqCst);
         let allowed = [
@@ -97,6 +96,7 @@ async fn shutdown(State(state): State<Arc<WorkerState>>) -> Json<Value> {
 }
 
 async fn nudge(State(state): State<Arc<WorkerState>>) -> Json<Value> {
+    state.touch();
     state.wake.notify_waiters();
     Json(json!({"ok": true}))
 }
@@ -144,6 +144,7 @@ struct EventBody {
 /// handler as the local hook, including stripping and redaction, and
 /// returns the hook's output.
 async fn events(State(state): State<Arc<WorkerState>>, Json(body): Json<EventBody>) -> Response {
+    state.touch();
     let Some(kind) = HookKind::parse(&body.event) else {
         return (StatusCode::BAD_REQUEST, "unknown event").into_response();
     };
@@ -170,6 +171,7 @@ async fn context_inject(
     State(state): State<Arc<WorkerState>>,
     Query(q): Query<ContextQuery>,
 ) -> Response {
+    state.touch();
     let Some(cwd) = q.cwd.filter(|c| !c.is_empty()) else {
         return (StatusCode::BAD_REQUEST, "cwd is required").into_response();
     };

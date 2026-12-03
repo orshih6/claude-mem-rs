@@ -1,0 +1,1 @@
+{"session_id": "{{SESSION}}", "transcript_path": "{{TRANSCRIPT}}", "cwd": "{{CWD}}", "hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": {"file_path": "{{CWD}}/src/login.rs"}, "tool_use_id": "toolu_01READ"}
