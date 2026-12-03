@@ -23,9 +23,12 @@ change and drop decision, and the plan for each step.
 - No telemetry, analytics, auto-update or "phone home" code. The only network
   calls are to an LLM endpoint the user configured, and the model download
   run by `models fetch`.
-- Every provider is optional. Providers: `openai-compatible` (local servers),
-  `claude-cli` (`claude -p`), `none` (no model). Never add a provider that
-  needs a paid account as the default.
+- Every provider is optional. Providers: `claude-cli` (`claude -p`, the
+  default, owner decision in `docs/DESIGN.md` 8.2), `openai-compatible`
+  (local servers), `none` (no model). If `claude` is not found, the chain
+  falls back to `none` and says so. No hosted API key, account sign-up or
+  paid service of this project's own is ever required, and the no-LLM
+  fallback always works.
 - Keyword search works with no model downloaded. Vectors live in SQLite.
 - The worker binds 127.0.0.1 by default. Every HTTP route except
   `GET /api/health` needs the token. A non-loopback bind needs a configured
@@ -41,7 +44,7 @@ change and drop decision, and the plan for each step.
 - One worker per data directory (lock file). No long-lived child processes;
   a provider child runs in the worker's process group and is killed with it.
 - Schema changes are new numbered migrations in
-  `crates/cmem-storage/src/migrations.rs`. Never edit a shipped migration.
+  `crates/cmr-storage/src/migrations.rs`. Never edit a shipped migration.
   Keep `import_map.rs` and its test in step with the schema.
 - No `unsafe` code.
 
@@ -68,6 +71,14 @@ change and drop decision, and the plan for each step.
 
 ## Layout
 
-- `crates/cmem-storage`: SQLite schema, migrations, FTS5, typed access
+- `crates/cmr-storage`: SQLite schema, migrations, FTS5, typed access
   (`Db`), the work queue, embeddings table, claude-mem import map.
+- `crates/cmr-core`: config, data directory, project naming, privacy,
+  modes, prompts, parser, context text.
+- `crates/cmr-providers`: `claude-cli`, `openai-compatible`, `none`.
+- `crates/cmr-hooks`: Claude Code hook handlers and envelopes.
+- `crates/cmr-worker`: queue runners, embeddings, HTTP API.
+- `crates/cmr-search`: keyword, vector and hybrid search, the local model.
+- `crates/cmr-mcp`: the stdio MCP server.
+- `crates/cmr`: the `cmr` binary.
 - `docs/DESIGN.md`: the design and the plan for steps 2 to 4.
