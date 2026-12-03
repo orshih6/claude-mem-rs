@@ -2,7 +2,8 @@
 //!
 //! - **Read-only on the source.** A rollback-journal database is opened
 //!   read-only. A WAL database (claude-mem's normal mode) is copied, with
-//!   its `-wal` file, to a temporary directory and the copy is read,
+//!   its `-wal` file, to a temporary directory and the copy is read (copied
+//!   again if either file changed during the copy, then `quick_check`ed),
 //!   because SQLite creates `-wal` and `-shm` files next to a WAL database
 //!   even for a read-only reader. Nothing is ever written next to the
 //!   source.
@@ -21,7 +22,8 @@
 //!   (`cmr_core::privacy::Redactor`, from the store's `[privacy]` config)
 //!   before it is written. Key columns (`id`, `*_id`, `*_epoch`,
 //!   `content_hash`) are left as they are so a second run matches.
-//! - **All or nothing.** The whole import is one transaction.
+//! - **All or nothing.** The whole import is one `BEGIN IMMEDIATE`
+//!   transaction.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -162,6 +164,10 @@ fn is_wal(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// How often a WAL source is copied before the import gives up because
+/// claude-mem keeps writing.
+const COPY_TRIES: usize = 5;
+
 fn open_source(path: &Path) -> Result<Source, ImportError> {
     let wal = PathBuf::from(format!("{}-wal", path.display()));
     if !is_wal(path) && !wal.exists() {
@@ -178,13 +184,47 @@ fn open_source(path: &Path) -> Result<Source, ImportError> {
     std::fs::create_dir_all(&dir).map_err(src_err)?;
     let guard = TempDir(dir.clone());
     let copy = dir.join(DB_FILENAME);
-    std::fs::copy(path, &copy).map_err(src_err)?;
-    if wal.is_file() {
-        std::fs::copy(&wal, dir.join(format!("{DB_FILENAME}-wal"))).map_err(src_err)?;
+    let copy_wal = dir.join(format!("{DB_FILENAME}-wal"));
+    // Two plain copies can tear while claude-mem writes (a checkpoint
+    // rewrites pages of the main file). Copy until neither file changed
+    // during the copy. A torn tail of the WAL alone is safe: SQLite ignores
+    // frames after the last whole commit.
+    let stamp = |p: &Path| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    let mut steady = false;
+    for _ in 0..COPY_TRIES {
+        let before = (stamp(path), stamp(&wal));
+        std::fs::copy(path, &copy).map_err(src_err)?;
+        let _ = std::fs::remove_file(&copy_wal);
+        if wal.is_file() {
+            std::fs::copy(&wal, &copy_wal).map_err(src_err)?;
+        }
+        if (stamp(path), stamp(&wal)) == before {
+            steady = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    if !steady {
+        return Err(ImportError::Source(
+            "the database kept changing while it was copied; stop claude-mem's worker and try again"
+                .into(),
+        ));
     }
     let conn = Connection::open(&copy).map_err(src_err)?;
     conn.pragma_update(None, "query_only", true)
         .map_err(src_err)?;
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(src_err)?;
+    if check != "ok" {
+        return Err(ImportError::Source(format!(
+            "the copy of the database is damaged ({check}); stop claude-mem's worker and try again"
+        )));
+    }
     Ok(Source {
         conn,
         _copy: Some(guard),
@@ -388,7 +428,11 @@ pub fn import(
 
     let redactor = Redactor::new(&opts.privacy);
     let conn = store.connection();
-    let tx = conn.unchecked_transaction().map_err(dst_err)?;
+    // BEGIN IMMEDIATE: take the write lock before the first read, so a
+    // running cmr worker cannot write in between and fail the import with
+    // SQLITE_BUSY_SNAPSHOT; it waits (busy timeout) instead.
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(dst_err)?;
     let db = Db::new(&tx);
     let mut maps = Maps::default();
 

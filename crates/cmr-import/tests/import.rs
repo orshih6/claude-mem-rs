@@ -427,3 +427,44 @@ fn prompts_sharing_a_turn_number_are_all_imported() {
         1
     );
 }
+
+/// A live WAL source (claude-mem still open, commits only in the -wal
+/// file) is copied whole, and the import waits for a cmr writer instead
+/// of failing.
+#[test]
+fn a_live_wal_source_and_a_busy_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    let live = Connection::open(src.join("claude-mem.db")).unwrap();
+    let _: String = live
+        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+        .unwrap();
+    live.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    live.execute(
+        "UPDATE observations SET title = 'Only in the WAL' WHERE id = 4",
+        [],
+    )
+    .unwrap();
+    assert!(src.join("claude-mem.db-wal").exists());
+
+    let db = tmp.path().join("cmr/memory.db");
+    let mut store = Store::open(&db).unwrap();
+    // Another writer (the worker) holds the store's write lock briefly.
+    let other = Connection::open(&db).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let r = import(&mut store, &src, &Options::default()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(r.tables["observations"].imported, 4);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM observations WHERE title = 'Only in the WAL'"
+        ),
+        1
+    );
+    drop(live);
+}

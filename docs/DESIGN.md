@@ -1141,8 +1141,18 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
   database (claude-mem's normal mode) is copied with its `-wal` file to a
   temporary directory, because SQLite creates `-wal` and `-shm` next to a
   WAL database even for a read-only reader. Tested by hashing the source
-  directory before and after.
-- One transaction (or none with `--dry-run`). Natural keys make it safe
+  directory before and after. **Change (step 5)**: two plain file copies
+  can tear while claude-mem still writes (a checkpoint rewrites pages of
+  the main file), so the pair is copied again until neither file changed
+  during the copy (5 tries, then a clear error asking to stop claude-mem's
+  worker), and the copy must pass `PRAGMA quick_check`. A torn WAL tail is
+  harmless: SQLite drops frames after the last whole commit. SQLite's
+  backup API was not used because it needs a connection on the source,
+  which creates `-shm` next to it.
+- One `BEGIN IMMEDIATE` transaction (or none with `--dry-run`). Immediate
+  (step 5) so a running worker cannot write between the import's first
+  read and first write, which would fail a deferred transaction with
+  `SQLITE_BUSY_SNAPSHOT`; the worker waits on the busy timeout instead. Natural keys make it safe
   to run twice: sessions on (platform, content session id), observations
   on (session, content hash), summaries on (session, time, turn),
   prompts on their source row (`source_key`, `claude-mem:<table>:<id>`)
