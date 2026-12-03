@@ -94,6 +94,7 @@ pub enum ExtraTable {
     Observations,
     Summaries,
     UserPrompts,
+    ToolEvents,
 }
 
 impl ExtraTable {
@@ -103,6 +104,7 @@ impl ExtraTable {
             ExtraTable::Observations => "observations",
             ExtraTable::Summaries => "summaries",
             ExtraTable::UserPrompts => "user_prompts",
+            ExtraTable::ToolEvents => "tool_events",
         }
     }
 }

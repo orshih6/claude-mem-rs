@@ -12,6 +12,7 @@
 mod embeddings;
 mod error;
 mod fts;
+pub mod import_map;
 mod legacy;
 pub mod migrations;
 mod model;

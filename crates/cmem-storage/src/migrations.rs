@@ -214,6 +214,7 @@ CREATE TABLE tool_events (
     agent_id            TEXT,
     observation_id      INTEGER REFERENCES observations (id) ON DELETE SET NULL,
     created_at_epoch    INTEGER NOT NULL,
+    extra               TEXT,
     UNIQUE (session_id, tool_use_id)
 );
 CREATE INDEX idx_tool_events_project_recent ON tool_events (project COLLATE NOCASE, created_at_epoch DESC);
