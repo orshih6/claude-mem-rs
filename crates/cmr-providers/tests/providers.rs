@@ -258,28 +258,49 @@ async fn claude_cli_workdir_is_private_and_removed() {
     let reply =
         serde_json::to_string(&json!({"type": "result", "is_error": false, "result": GOOD_OBS}))
             .unwrap();
-    for (body, timeout) in [
-        (
-            format!("cat <<'EOF'\n{reply}\nEOF"),
-            Duration::from_secs(10),
-        ),
-        ("echo boom >&2; exit 1".to_string(), Duration::from_secs(10)),
-        ("sleep 30".to_string(), Duration::from_millis(500)),
+    // The stub records its working directory and that directory's mode in
+    // one file, written whole (a temporary file, then a rename), before its
+    // body runs: the record is either complete or absent.
+    let record = |body: &str| {
+        format!(
+            "d=\"$(dirname \"$0\")\"\n{{ pwd -P; stat -f %Lp . 2>/dev/null || stat -c %a .; }} > \"$d/record.tmp\" && mv \"$d/record.tmp\" \"$d/record.txt\"\n{body}"
+        )
+    };
+    for (body, timed_out) in [
+        (format!("cat <<'EOF'\n{reply}\nEOF"), false),
+        ("echo boom >&2; exit 1".to_string(), false),
+        ("sleep 30".to_string(), true),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let record = format!(
-            "pwd -P > \"$(dirname \"$0\")/cwd.txt\"\nstat -f %Lp . 2>/dev/null > \"$(dirname \"$0\")/mode.txt\" || stat -c %a . > \"$(dirname \"$0\")/mode.txt\"\n{body}"
-        );
-        let script = stub_script(dir.path(), &record);
-        let _ = cli(script, timeout).observe(&job()).await;
-        let cwd = std::fs::read_to_string(dir.path().join("cwd.txt")).unwrap();
-        let cwd = std::path::PathBuf::from(cwd.trim());
+        let mut timeout = if timed_out {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(60)
+        };
+        // On a loaded machine the timeout can kill the child before it has
+        // written its record. Such a run must still have timed out (checked
+        // on every try); it is then repeated with twice the timeout until
+        // the record is there.
+        let (_dir, record_text) = loop {
+            let dir = tempfile::tempdir().unwrap();
+            let script = stub_script(dir.path(), &record(&body));
+            let result = cli(script, timeout).observe(&job()).await;
+            if timed_out {
+                assert!(matches!(result, Err(ProviderError::Timeout)), "{result:?}");
+            }
+            match std::fs::read_to_string(dir.path().join("record.txt")) {
+                Ok(r) => break (dir, r),
+                Err(_) if timed_out && timeout < Duration::from_secs(60) => timeout *= 2,
+                Err(e) => panic!("the stub wrote no record after {body:?}: {e}"),
+            }
+        };
+        let mut lines = record_text.lines();
+        let cwd = std::path::PathBuf::from(lines.next().unwrap_or_default().trim());
+        let mode = lines.next().unwrap_or_default().trim();
         let name = cwd.file_name().unwrap().to_string_lossy().to_string();
         assert!(name.starts_with("cmr-observer-"), "{cwd:?}");
         // Not the old predictable cmr-observer-<pid>.
         assert_ne!(name, format!("cmr-observer-{}", std::process::id()));
-        let mode = std::fs::read_to_string(dir.path().join("mode.txt")).unwrap();
-        assert_eq!(mode.trim(), "700", "mode of {cwd:?}");
+        assert_eq!(mode, "700", "mode of {cwd:?}");
         // Give a killed child a moment; the directory is removed by then.
         for _ in 0..50 {
             if !cwd.exists() {
