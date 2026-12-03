@@ -159,3 +159,62 @@ fn in_memory_store_works() {
     );
     assert!(store.path().is_none());
 }
+
+/// Migration 2 rebuilds user_prompts: rows, ids and the FTS index survive,
+/// captured prompts stay one per turn, imported ones (with a source key)
+/// may share a turn.
+#[test]
+fn migration_2_keeps_prompts_and_relaxes_imported_turns() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+    migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..1]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, content_session_id, memory_session_id, platform_source, project, status, started_at_epoch)
+           VALUES (7, 'c', 'm', 'claude', 'p', 'active', 1);
+         INSERT INTO user_prompts (id, session_id, content_session_id, prompt_number, prompt_text, created_at_epoch)
+           VALUES (42, 7, 'c', 1, 'find the zebra bug', 1);",
+    )
+    .unwrap();
+    assert_eq!(migrations::migrate(&mut conn).unwrap(), vec![2]);
+    let (id, text): (i64, String) = conn
+        .query_row(
+            "SELECT p.id, p.prompt_text FROM user_prompts_fts f JOIN user_prompts p ON p.id = f.rowid
+             WHERE user_prompts_fts MATCH 'zebra'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((id, text.as_str()), (42, "find the zebra bug"));
+    // A second captured prompt for turn 1 is refused.
+    assert!(conn
+        .execute(
+            "INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text, created_at_epoch)
+             VALUES (7, 'c', 1, 'again', 2)",
+            [],
+        )
+        .is_err());
+    // Imported prompts for turn 1 are fine, once per source key.
+    for key in ["claude-mem:user_prompts:1", "claude-mem:user_prompts:2"] {
+        conn.execute(
+            "INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text, created_at_epoch, source_key)
+             VALUES (7, 'c', 1, 'imported', 3, ?1)",
+            [key],
+        )
+        .unwrap();
+    }
+    assert!(conn
+        .execute(
+            "INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text, created_at_epoch, source_key)
+             VALUES (7, 'c', 1, 'dup', 3, 'claude-mem:user_prompts:1')",
+            [],
+        )
+        .is_err());
+    // Delete triggers still keep FTS in step.
+    conn.execute("DELETE FROM user_prompts WHERE id = 42", [])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO user_prompts_fts (user_prompts_fts) VALUES ('integrity-check')",
+        [],
+    )
+    .unwrap();
+}

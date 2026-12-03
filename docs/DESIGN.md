@@ -1145,8 +1145,17 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
 - One transaction (or none with `--dry-run`). Natural keys make it safe
   to run twice: sessions on (platform, content session id), observations
   on (session, content hash), summaries on (session, time, turn),
-  prompts on (session, turn), tool uses on (session, tool_use_id), legacy
-  rows on (table, primary key).
+  prompts on their source row (`source_key`, `claude-mem:<table>:<id>`)
+  or the same turn with the same text, tool uses on (session,
+  tool_use_id), legacy rows on (table, primary key).
+- **Change (step 5)**: prompts were keyed on (session, turn), but
+  claude-mem allows two prompts with the same turn number (its only
+  unique index is (session_db_id, native_prompt_id)), so the second was
+  dropped as "already here". Migration 2 rebuilds `user_prompts` with a
+  `source_key` column: the one-prompt-per-turn rule now holds only for
+  prompts cmr captured itself (`source_key IS NULL`), and imported rows
+  are unique per (session, source key). Ids, the FTS index and vectors
+  are kept.
 - A session cmr already captured (same Claude Code session id) is joined:
   claude-mem's rows go under cmr's memory session id. A claude-mem session
   with no memory session id gets `cm-<platform>-<content id>`. An

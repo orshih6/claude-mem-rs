@@ -14,7 +14,7 @@
 //! - **Safe to run twice.** Each row is matched on its natural key before it
 //!   is inserted: sessions on (platform, content session id), observations
 //!   on (session, content hash), summaries on (session, time, turn), prompts
-//!   on (session, turn), tool events on (session, tool_use_id), legacy rows
+//!   on their source row (or the same turn and text), tool events on (session, tool_use_id), legacy rows
 //!   on (table, primary key). A second run adds nothing.
 //! - **Cleaned like hooked text.** Every text value is run through the same
 //!   privacy-tag stripping and secret redaction the hooks apply
@@ -789,11 +789,43 @@ fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
     } else {
         text(row, "prompt_text").filter(|t| !t.is_empty())
     };
-    let changed = conn.execute(
+    let source_key = format!(
+        "claude-mem:{}:{}",
+        if private {
+            "private_prompt_turns"
+        } else {
+            "user_prompts"
+        },
+        text(row, "id").unwrap_or_default()
+    );
+    // Already here: this source row (an earlier import), or the same turn
+    // with the same text (cmr's own capture of that session, or an import
+    // made before source keys existed).
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM user_prompts WHERE session_id = ?1
+               AND (source_key = ?2
+                    OR (prompt_number = ?3 AND prompt_text IS ?4 AND is_private = ?5))
+             LIMIT 1",
+            params![
+                session,
+                source_key,
+                number,
+                prompt_text,
+                (private || prompt_text.is_none()) as i64
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(Outcome::Existing);
+    }
+    // claude-mem allows several prompts per turn number, so imported rows
+    // are keyed on their source row, not on (session, turn).
+    conn.execute(
         "INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text,
-            is_private, created_at_epoch, extra)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT (session_id, prompt_number) DO NOTHING",
+            is_private, created_at_epoch, extra, source_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             session,
             content,
@@ -802,13 +834,10 @@ fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
             (private || prompt_text.is_none()) as i64,
             int(row, "created_at_epoch").unwrap_or(0),
             extra_of(row, columns_of(table)),
+            source_key,
         ],
     )?;
-    Ok(if changed == 1 {
-        Outcome::Imported
-    } else {
-        Outcome::Existing
-    })
+    Ok(Outcome::Imported)
 }
 
 fn import_tool_use(db: &Db<'_>, row: &Row, maps: &Maps) -> R {

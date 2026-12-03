@@ -22,11 +22,18 @@ pub struct Migration {
 }
 
 /// All migrations this build knows, oldest first.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial",
-    sql: V1_INITIAL,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial",
+        sql: V1_INITIAL,
+    },
+    Migration {
+        version: 2,
+        name: "user_prompts_source_key",
+        sql: V2_USER_PROMPTS_SOURCE_KEY,
+    },
+];
 
 /// The newest schema version this build can read and write.
 pub fn latest_version() -> i64 {
@@ -325,6 +332,55 @@ CREATE VIRTUAL TABLE user_prompts_fts USING fts5 (
     prompt_text,
     content = 'user_prompts', content_rowid = 'id', tokenize = 'unicode61'
 );
+CREATE TRIGGER user_prompts_fts_ai AFTER INSERT ON user_prompts BEGIN
+    INSERT INTO user_prompts_fts (rowid, prompt_text) VALUES (new.id, new.prompt_text);
+END;
+CREATE TRIGGER user_prompts_fts_ad AFTER DELETE ON user_prompts BEGIN
+    INSERT INTO user_prompts_fts (user_prompts_fts, rowid, prompt_text) VALUES ('delete', old.id, old.prompt_text);
+END;
+CREATE TRIGGER user_prompts_fts_au AFTER UPDATE OF prompt_text ON user_prompts BEGIN
+    INSERT INTO user_prompts_fts (user_prompts_fts, rowid, prompt_text) VALUES ('delete', old.id, old.prompt_text);
+    INSERT INTO user_prompts_fts (rowid, prompt_text) VALUES (new.id, new.prompt_text);
+END;
+"#;
+
+/// claude-mem allows two prompts with the same turn number in a session
+/// (its only unique index is (session_db_id, native_prompt_id)), so
+/// imported prompts may not be keyed on the turn. `source_key` names an
+/// imported row's origin (`claude-mem:<table>:<id>`); the one-per-turn rule
+/// stays for prompts cmr captured itself (`source_key IS NULL`). SQLite
+/// cannot drop a table constraint, so the table is rebuilt with the same
+/// ids (the FTS index and embeddings refer to them) and its index and
+/// triggers are made again.
+const V2_USER_PROMPTS_SOURCE_KEY: &str = r#"
+CREATE TABLE user_prompts_v2 (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id          INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+    content_session_id  TEXT NOT NULL,
+    prompt_number       INTEGER NOT NULL,
+    prompt_text         TEXT,
+    is_private          INTEGER NOT NULL DEFAULT 0 CHECK (is_private IN (0, 1)),
+    created_at_epoch    INTEGER NOT NULL,
+    extra               TEXT,
+    source_key          TEXT,
+    CHECK (is_private = 1 OR prompt_text IS NOT NULL)
+);
+INSERT INTO user_prompts_v2 (id, session_id, content_session_id, prompt_number, prompt_text,
+    is_private, created_at_epoch, extra)
+SELECT id, session_id, content_session_id, prompt_number, prompt_text,
+    is_private, created_at_epoch, extra
+FROM user_prompts;
+DROP TABLE user_prompts;
+ALTER TABLE user_prompts_v2 RENAME TO user_prompts;
+CREATE UNIQUE INDEX ux_user_prompts_turn ON user_prompts (session_id, prompt_number)
+    WHERE source_key IS NULL;
+CREATE UNIQUE INDEX ux_user_prompts_source ON user_prompts (session_id, source_key)
+    WHERE source_key IS NOT NULL;
+CREATE INDEX idx_user_prompts_recent ON user_prompts (created_at_epoch DESC);
+CREATE INDEX idx_user_prompts_session_turn ON user_prompts (session_id, prompt_number);
+CREATE TRIGGER embeddings_prompt_ad AFTER DELETE ON user_prompts BEGIN
+    DELETE FROM embeddings WHERE doc_kind = 'prompt' AND doc_id = old.id;
+END;
 CREATE TRIGGER user_prompts_fts_ai AFTER INSERT ON user_prompts BEGIN
     INSERT INTO user_prompts_fts (rowid, prompt_text) VALUES (new.id, new.prompt_text);
 END;

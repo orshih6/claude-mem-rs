@@ -20,7 +20,8 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<UserPrompt> {
 impl Db<'_> {
     /// Stores a user prompt. A prompt whose text is empty (it was entirely
     /// private) is kept as a private turn with no text. Storing the same
-    /// (session, prompt number) twice returns the first row's id.
+    /// (session, prompt number) twice returns the first row's id. (Imported
+    /// prompts carry a `source_key` and are not held to one per turn.)
     pub fn insert_prompt(&self, new: &NewUserPrompt) -> Result<i64> {
         let text = new.prompt_text.as_deref().filter(|t| !t.trim().is_empty());
         let private = text.is_none();
@@ -37,7 +38,7 @@ impl Db<'_> {
             self.conn.execute(
                 "INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text, is_private, created_at_epoch)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT (session_id, prompt_number) DO NOTHING",
+                 ON CONFLICT (session_id, prompt_number) WHERE source_key IS NULL DO NOTHING",
                 params![
                     new.session_id,
                     content_id,
@@ -48,7 +49,7 @@ impl Db<'_> {
                 ],
             )?;
             Ok(self.conn.query_row(
-                "SELECT id FROM user_prompts WHERE session_id = ?1 AND prompt_number = ?2",
+                "SELECT id FROM user_prompts WHERE session_id = ?1 AND prompt_number = ?2 AND source_key IS NULL",
                 params![new.session_id, new.prompt_number],
                 |r| r.get(0),
             )?)

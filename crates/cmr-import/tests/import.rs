@@ -385,3 +385,45 @@ fn imported_text_is_stripped_and_redacted() {
         assert!(!all.contains(secret), "{secret} reached the store");
     }
 }
+
+/// claude-mem has no uniqueness on (session, turn): two prompts with the
+/// same turn number both arrive, and a second run adds nothing.
+#[test]
+fn prompts_sharing_a_turn_number_are_all_imported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    {
+        let c = Connection::open(src.join("claude-mem.db")).unwrap();
+        c.execute(
+            "INSERT INTO user_prompts (session_db_id, content_session_id, prompt_number, prompt_text,
+                created_at, created_at_epoch, native_prompt_id)
+             VALUES (1, 'cc-session-a', 1, 'And check the remember-me cookie',
+                '2026-11-30T10:00:30.000Z', 1796032830000, 'native-2')",
+            [],
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+    let r = import(&mut store, &src, &Options::default()).unwrap();
+    assert_eq!(r.tables["user_prompts"].imported, 4, "{r:?}");
+    assert_eq!(r.tables["user_prompts"].existing, 0);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM user_prompts WHERE content_session_id = 'cc-session-a' AND prompt_number = 1"
+        ),
+        2
+    );
+    let again = import(&mut store, &src, &Options::default()).unwrap();
+    assert_eq!(again.tables["user_prompts"].imported, 0);
+    assert_eq!(again.tables["user_prompts"].existing, 4);
+    assert_eq!(again.tables["private_prompt_turns"].existing, 1);
+    // The new one is in the full-text index.
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM user_prompts_fts WHERE user_prompts_fts MATCH 'remember'"
+        ),
+        1
+    );
+}
