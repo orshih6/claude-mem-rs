@@ -1,0 +1,841 @@
+# claude-mem-rs design
+
+This is the plan for a Rust rewrite of
+[claude-mem](https://github.com/thedotmack/claude-mem). It was written from the
+source of claude-mem **v17.2.0**, commit `09f100c2b428451f40825ee34d482ed892d01634`
+(2 Dec 2026). Every path in the inventory is relative to that repository. To
+read along, clone it into `.reference/claude-mem` (see `CLAUDE.md`).
+
+Contents:
+
+1. [Goals](#1-goals)
+2. [How claude-mem works](#2-how-claude-mem-works)
+3. [Inventory and decisions](#3-inventory-and-decisions)
+4. [Rust design](#4-rust-design)
+5. [Improvements over claude-mem](#5-improvements-over-claude-mem)
+6. [Test plan](#6-test-plan)
+7. [Steps 2 to 4](#7-steps-2-to-4)
+8. [Questions for the owner](#8-questions-for-the-owner)
+
+Words used here:
+
+- **Keep**: behave the same way.
+- **Change**: keep the feature, change how it works. The reason is given.
+- **Drop**: not in the rewrite. The reason is given.
+
+## 1. Goals
+
+In order of priority:
+
+1. Fully self-hosted and free to run. No account, subscription, hosted
+   service, telemetry, licence key or paid feature. Works offline on one
+   machine. The LLM and the embedding model are optional and local.
+2. One Rust binary. No Node, Bun or Python at run time.
+3. Behaves like claude-mem where it matters: the same Claude Code hook points,
+   the same kinds of stored data, comparable search tools, and an importer for
+   an existing claude-mem database.
+4. Better where it can be: memory, start-up time, no orphan processes, a
+   crash-safe queue, secret redaction, per-project isolation, clear config,
+   real tests.
+
+## 2. How claude-mem works
+
+claude-mem is a Claude Code plugin written in TypeScript and run by Bun.
+
+1. **Hooks.** Claude Code runs `claude-mem hook claude-code <event>` on
+   SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop,
+   SubagentStop and SessionEnd (`plugin/hooks/hooks.json`). Each hook reads
+   the event JSON on stdin and talks to the worker over HTTP.
+2. **Worker.** A Bun daemon on `127.0.0.1:37700 + uid % 100`
+   (`src/shared/install-port.ts`) keeps a per-session buffer of tool events in
+   memory and feeds them to an "observer" LLM conversation.
+3. **Compression.** The observer turns each tool event into zero or more
+   *observations* (XML: type, title, subtitle, facts, narrative, concepts,
+   files read and modified), and at Stop writes a *session summary* (request,
+   investigated, learned, completed, next steps, notes). The default observer
+   is the Claude Agent SDK on the user's Claude login (`CLAUDE_MEM_PROVIDER=claude`).
+4. **Storage.** SQLite (`~/.claude-mem/claude-mem.db`, schema version 77) with
+   FTS5, plus Chroma for vectors, run through `uvx chroma-mcp`.
+5. **Context injection.** At SessionStart the hook asks the worker for a
+   timeline of recent observations and summaries for the project and returns
+   it as `additionalContext`. PreToolUse adds past observations about a file
+   before Claude reads it.
+6. **Search.** An MCP server (`plugin/.mcp.json`, `src/servers/mcp-server.ts`)
+   offers `search`, `timeline`, `get_observations` and about 25 more tools.
+7. **Viewer.** Two web UIs served by the worker: the classic memory viewer
+   (`/viewer`) and "My Work" (`/`).
+
+Around that core it has many extras: integrations for about 25 other agents, a
+hosted inference gateway and cloud sync (cmem.ai), PostHog telemetry,
+auto-update, a Postgres "server runtime", media capture, work state, deliverables
+and more. Section 3 lists them all.
+
+## 3. Inventory and decisions
+
+### 3.1 Hooks (Claude Code)
+
+All hooks run one launcher, `claude-mem` (`src/launcher/claude-mem-launcher.ts`),
+which runs `plugin/scripts/hook-service.cjs` under Bun
+(`src/cli/hook-entry.ts`, `src/cli/hook-command.ts`). The input adapter is
+`src/cli/adapters/claude-code.ts`; handlers are in `src/cli/handlers/`.
+
+Shared rules (`src/cli/hook-command.ts:109-211`, `src/shared/hook-constants.ts`):
+
+- A hook never exits with code 2 and never blocks Claude Code. Every failure
+  prints the no-op envelope `{"continue":true,"suppressOutput":true}` and
+  exits 0. For SessionStart the envelope also carries
+  `hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: ""}`.
+- Env switches skip hooks before stdin is read:
+  `CLAUDE_MEM_DISABLE_TOOL_HOOKS`, `CLAUDE_MEM_DISABLE_OBSERVATION`,
+  `CLAUDE_MEM_DISABLE_FILE_CONTEXT`, `CLAUDE_MEM_DISABLE_SUMMARY`.
+- Fields read from stdin: `session_id`, `cwd`, `source`, `prompt`,
+  `tool_name`, `tool_input`, `tool_response`, `tool_use_id`,
+  `transcript_path`, `last_assistant_message`, `agent_id`, `agent_type`,
+  `hook_event_name` (a `PostToolUseFailure` response becomes
+  `{is_error, error, is_interrupt}`).
+
+| Hook | Matcher, timeout | What it does | Source | Decision |
+|---|---|---|---|---|
+| Setup | `*`, 300 s | Runs `version-check.js`, installs Bun deps if missing | `plugin/hooks/hooks.json`, `plugin/scripts/version-check.js` | **Drop.** One binary has no dependencies to install. |
+| SessionStart `start` | all sources, async | Starts the worker | `src/services/worker-service.ts:2215`, `src/services/worker-spawner.ts` | **Change.** Not needed as a separate hook: the hooks that need the worker start it (4.6). |
+| SessionStart `context` | `startup\|clear\|compact`, 60 s | `GET /api/context/inject`; returns `additionalContext` (timeline) and a `systemMessage` banner. Skips `resume` (keeps the prompt cache) and excluded projects. | `src/cli/handlers/context.ts:461-841` | **Keep**, but computed by the hook process straight from SQLite (4.6), so it works with no worker. |
+| SessionStart `ensure-launcher` | 180 s | Places the on-PATH launcher after plugin updates | `src/launcher/ensure-launcher.ts` | **Drop.** The plugin calls the binary directly. |
+| UserPromptSubmit `session-init` | 15 s | `POST /api/sessions/init` {contentSessionId, project, prompt, platformSource, cwd, agentId, agentType}; creates the session, stores the prompt, numbers the turn. A prompt that is empty after tag stripping is stored as a private turn and turns off capture for that turn. Optional semantic inject (`/api/context/semantic`, off by default). | `src/cli/handlers/session-init.ts`, `src/services/worker/http/routes/SessionRoutes.ts:1025-1045` | **Keep**. Semantic inject kept as an option, off by default. |
+| PostToolUse and PostToolUseFailure `observation` | `*`, async | One `POST /api/sessions/observations` with a 250 ms deadline. Never retried, never written to disk. Skips claude-mem's own tools, excluded projects, `CLAUDE_MEM_SKIP_TOOLS` (default `ListMcpResourcesTool,SlashCommand,Skill,TodoWrite,AskUserQuestion`), private turns, duplicates by `tool_use_id`. | `src/cli/handlers/observation.ts`, `src/cli/live-observer-event.ts`, `src/services/worker/http/shared.ts:234-519` | **Change.** The hook writes the event to the durable queue itself (4.6). An event is never lost because the worker was down. Skip rules kept. |
+| PreToolUse `file-context` | `Read\|read_file\|Bash\|Grep\|Glob\|memory_search...`, 15 s | `GET /api/observations/by-file` for files of 1.5 KB or more; injects up to 15 past observations as a timeline. A "read gate" denies a full Read of a source file of 32 KB or more and points to `smart_outline`. Also injects search results when Claude reads its native memory folder. | `src/cli/handlers/file-context.ts:373-491`, `memory-search.ts`, `file-context-dedupe.ts` | **Keep** the file timeline (from SQLite in the hook). **Drop** the read gate: it denies a normal tool call and depends on tree-sitter tools we do not ship. **Drop** the native-memory search inject for now (small; can return later). |
+| Stop `summarize` | async | Takes `last_assistant_message` (or the last assistant turn from the transcript), strips tags, `POST /api/sessions/summarize`. Skips subagents. Also captures advisor calls and deliverables. | `src/cli/handlers/summarize.ts:107-271` | **Change** like `observation`: queued durably. Advisor calls and deliverables dropped (3.15). |
+| SubagentStop | async | Spools `subagent_stop` metadata and deliverables | `src/cli/handlers/subagent-stop.ts` | **Keep** as a light marker (agent id on the session). Deliverables dropped. |
+| SessionEnd | async, 1.5 s budget | Spools `session_end`; the worker wraps the session up | `src/cli/handlers/session-end.ts` | **Keep**: marks the session completed and lets the worker write a final summary if none exists. |
+
+The durable "hook spool" (`src/shared/hook-spool.ts`,
+`src/services/worker/hook-spool-drain.ts`, files in `<data>/state/hook-spool/`)
+exists only for metadata events in claude-mem. **Change**: the SQLite queue
+replaces it for every event.
+
+Hooks also exist for other agents (3.13). The Claude Code ones come first.
+
+### 3.2 Worker process
+
+| Item | claude-mem | Source | Decision |
+|---|---|---|---|
+| Start | Spawned by `claude-mem start` or lazily by a hook, under a spawn lock; `bun worker-service.cjs --daemon`, detached with `setsid` | `src/services/worker-spawner.ts`, `src/shared/worker-spawn-gate.ts`, `src/services/infrastructure/ProcessManager.ts:607` | **Keep** lazy start. One lock file per data directory instead of a PID file plus port probing. |
+| Port and bind | `127.0.0.1`, port `37700 + uid % 100` | `src/shared/install-port.ts`, `src/services/worker/worker-bind-host.ts` | **Keep** 127.0.0.1. **Change** port: the OS picks a free port and the worker writes it to `worker.json`; a fixed port is still allowed in config. Avoids clashing with a claude-mem install on the same machine. |
+| Readiness | `/api/health`, `/api/readiness`, `/api/ready` (SSE boot phases); 503 until DB init ends | `src/services/server/Server.ts:533`, `src/services/worker-service.ts:943-975` | **Change**: start-up is fast enough (open SQLite, migrate) that one `/api/health` is enough. |
+| PID and heartbeat files, supervisor registry | `worker.pid`, `worker-heartbeat.json`, `supervisor.json` | `src/supervisor/*` | **Change**: one `worker.lock` (advisory lock held for the worker's life) and `worker.json` (pid, port, version, token path). The OS releases the lock when the process dies, so there is no stale-PID logic. |
+| Orphan handling | Registry of children, a boot sweep that kills orphaned `chroma-mcp` trees, ghost-port reclaim, version-mismatch SIGKILL | `src/supervisor/orphan-chroma-sweep.ts`, `src/shared/port-reclaim.ts`, `src/shared/worker-utils.ts:1344-1410` | **Change**: there are no long-lived children (no Chroma, no SDK subprocess pool). The only child is a `claude -p` run per job, in the worker's process group, killed on timeout and on drop. |
+| Shutdown | `/api/admin/shutdown`, signals, graceful drain, cascade SIGTERM/SIGKILL | `src/services/worker-shutdown.ts`, `src/supervisor/shutdown.ts` | **Keep** signals and an admin route. On shutdown, items in progress are released back to the queue. |
+| Idle exit | Opt-in, `CLAUDE_MEM_IDLE_EXIT_SEC=0` (off) | `src/services/worker/idle-exit-monitor.ts` | **Change**: on by default (10 minutes with an empty queue and no viewer client). The worker is started again by the next hook that needs it. |
+| HTTP auth | None by default. Optional local token (`CLAUDE_MEM_LOCAL_API_TOKEN`), localhost-only admin routes, Host and CORS guards | `src/shared/local-api-token.ts`, `src/services/worker/http/middleware.ts` | **Change**: a token is always required except for `GET /api/health`. It is random per data directory, in a `0600` file. Host and Origin checks kept. Binding to a non-loopback address refuses to start without a configured token. |
+
+### 3.3 Worker HTTP routes
+
+claude-mem has about 150 routes (`src/services/worker/http/routes/*.ts`,
+`src/services/server/Server.ts`). Decisions by group:
+
+| Group | Routes | Decision |
+|---|---|---|
+| Health and admin | `/api/health`, `/api/readiness`, `/api/ready`, `/api/version`, `/api/admin/{shutdown,restart,doctor}` | Keep `health`, `version`, `admin/shutdown`. Drop the rest (not needed, see 3.2). |
+| Sessions | `POST /api/sessions/{init,observations,summarize,session-end}` (`SessionRoutes.ts:661-695`) | Keep as `POST /api/v1/events` (one route, typed body). Used by remote hooks (Docker server mode) and other agents. Local hooks write to SQLite directly. |
+| Context | `GET /api/context/inject`, `/api/context/recent`, `/api/context/preview`, `POST /api/context/semantic` | Keep `inject` and `semantic` (same output as the hook). |
+| Search | `/api/search`, `/api/timeline`, `/api/timeline/by-query`, `/api/search/by-file`, `/api/observations/by-file`, `POST /api/dumb-search` (`SearchRoutes.ts:238-251`) | Keep `search`, `timeline`, `observations/by-file`. Drop `dumb-search` (3.10). |
+| Data | `/api/observations`, `/api/summaries`, `/api/prompts`, `/api/observation/:id`, `POST /api/observations/batch`, `/api/session/:id`, `/api/sessions`, `/api/stats`, `/api/projects`, `POST /api/projects/merge`, deletes (`DataRoutes.ts:238-262`) | Keep (the viewer and MCP need them). |
+| Tool uses | `/api/tool-uses`, `POST /api/tool-uses/batch` | Keep, only when raw tool capture is on. |
+| Memory | `POST /api/memory/save`, `/api/memory/ingest` | Keep `save` (manual memory). Drop `ingest` (Claude auto-memory watcher, 3.15). |
+| Settings, logs | `/api/settings`, `/api/logs`, `/api/mcp/*` | Keep read-only settings and logs. Config is edited in the file. |
+| Spool | `/api/spool/{nudge,ingest}` | Change: `POST /api/v1/nudge` (wake the worker). Remote ingest is `/api/v1/events`. |
+| Viewer | `/`, `/viewer`, `/stream` (SSE) | Keep `/` (one viewer) and `/stream`. |
+| Chroma, dedup, advisor, work state, corpus, backup, media, sync, TeamBrain, My Work, setup, review stack, telemetry | many | Drop with their features (3.8, 3.15, 3.16). Backup becomes a CLI command. |
+| Server runtime `/v1/*` (Postgres) | `src/server/routes/v1/ServerV1Routes.ts` | Drop. The Docker image of the same binary is the shared server (4.6). |
+
+### 3.4 The queue
+
+claude-mem (`docs/architecture/observer-lifecycle.md`, `AGENTS.md`,
+`src/services/worker/SessionMessageBuffer.ts`, `src/shared/observer-work-policy.ts`,
+`src/services/worker/paid-send-budget.ts`):
+
+- Tool events live only in memory: at most 128 per session and 1,024 per
+  worker, dropped after 5 minutes, deduplicated by `tool_use_id`.
+- On a crash, restart, quota error or login error, pending events are
+  discarded on purpose and never replayed.
+- Each batch may be sent to the paid provider at most twice ("paid-send budget").
+- The old durable table `pending_messages` (migration v16,
+  `src/services/sqlite/SessionStore.ts:1860-1897`) is no longer used.
+
+The reason is cost: the default observer is a paid or quota-limited model,
+and the observer is a long stateful conversation, so replaying fragments later
+is both expensive and wrong.
+
+**Decision: change.** The rewrite has a durable SQLite queue (`pending_work`,
+`crates/cmem-storage/src/queue.rs`). It keeps the spirit of the cost rules:
+
+- The compressor is **stateless per item**: each prompt carries what it needs
+  (the user's request for the turn, the tool event, the titles of the
+  session's recent observations). Replaying an item is therefore correct.
+- Replay is **bounded**: at most `max_attempts` (default 3) per item, with
+  backoff; items older than `max_age` (default 24 h) are marked failed at
+  start-up instead of being processed; failed items are never retried
+  except by an explicit `queue retry`.
+- A quota or authentication error **pauses** the provider (items are released,
+  not counted as attempts) for a set time instead of discarding them. With the
+  default local providers this costs nothing. For `claude-cli` the config can
+  choose `on_quota = "discard"` to match claude-mem.
+- Deduplication by `(session, tool_use_id)` is a unique index, so a hook that
+  fires twice queues once.
+- Items of one session are processed in order, one at a time; sessions run in
+  parallel.
+
+### 3.5 Compression: prompts and formats
+
+| Item | claude-mem | Source | Decision |
+|---|---|---|---|
+| Observer prompt | Built from mode text: system identity, observer role, recording focus, skip guidance, then an XML skeleton of `<observation>` | `src/sdk/prompts.ts:44-152`, `plugin/modes/code.json` | **Keep** the XML output format and the field set, so stored data has the same shape. **Change** the framing: one self-contained prompt per item instead of a long conversation (3.4). |
+| Per-event prompt | `<observed_from_primary_session>` with `what_happened`, `occurred_at`, `working_directory`, `parameters`, `outcome`; fields over 16,000 chars cut to 60 % head and 30 % tail with an `<elided .../>` marker; image payloads replaced | `src/sdk/prompts.ts:186-472` | **Keep**, including the limits and image stripping. |
+| Summary prompt | `<summary>` with request, investigated, learned, completed, next_steps, notes; driven by the last assistant message; `<skip_summary reason=""/>` for nothing | `src/sdk/prompts.ts:478-512`, `docs/architecture/summary-content.md` | **Keep.** Also give it the session's observation titles, so the no-LLM path and the LLM path see the same input. |
+| Modes | `code` and others (law-study, email-investigation, meme-tokens), 29 language overrides, deep-merged; `CLAUDE_MEM_MODE` | `plugin/modes/*.json`, `src/services/domain/ModeManager.ts` | **Keep** the mode JSON format and ship the `code` mode (embedded in the binary). Other modes load from `<data>/modes/`. Language overrides: keep the mechanism; ship `code` only at first. |
+| Observation types (code mode) | bugfix, feature, refactor, change, discovery, decision, security_alert, security_note, sensitive | `plugin/modes/code.json` | **Keep.** |
+| Concepts | how-it-works, why-it-exists, what-changed, problem-solution, gotcha, pattern, trade-off | `plugin/modes/code.json` | **Keep.** |
+| Parser | Regex, case-insensitive; unknown type kept; missing type becomes the mode's first type; concepts cut at `:` and dropped if equal to the type; prose salvaged into title and narrative; entities decoded | `src/sdk/parser.ts` | **Keep** the same tolerance, written as a small Rust parser with tests from claude-mem's own cases. |
+| Bad output | Retry once in a fresh generation, then fallback provider, then drop; summaries without progress are not stored | `src/services/worker/agents/ResponseProcessor.ts:700-1010` | **Keep** "retry once, then fallback". **Change** "then drop" into "then store the no-LLM observation", so nothing is lost. |
+| Tier routing, thinking, conversation recycle | `CLAUDE_MEM_TIER_ROUTING_ENABLED`, `OBSERVER_MAX_CONVERSATION_CHARS` | `src/shared/SettingsDefaultsManager.ts` | **Drop.** One model per provider; no long conversation to recycle. |
+
+### 3.6 Providers
+
+| Provider | Needs | Source | Decision |
+|---|---|---|---|
+| `claude` (default): Claude Agent SDK | Claude Code login (subscription) or `ANTHROPIC_API_KEY` | `src/services/worker/ClaudeProvider.ts`, `src/shared/EnvManager.ts` | **Change** to `claude-cli`: run `claude -p` (the user's own CLI and login), one call per item, JSON output, no tools. Not the default. |
+| `gemini` | Gemini API key | `src/services/worker/GeminiProvider.ts` | **Drop** as its own provider. Reachable through `openai-compatible` if the user wants it. |
+| `openrouter` | OpenRouter key; also the route to the paid cmem.ai gateway | `src/services/worker/OpenRouterProvider.ts`, `src/shared/cmem-gateway.ts` | **Drop** as its own provider (OpenRouter speaks the OpenAI API). The cmem gateway is dropped (3.16). |
+| `openai-compatible` | Base URL, model, optional key; 34 presets incl. Ollama, LM Studio, vLLM | `src/services/worker/OpenAICompatProvider.ts`, `src/shared/openai-compat-presets.ts` | **Keep**, with presets for Ollama, llama.cpp server, LM Studio and vLLM only (all local). Any other URL works by config. |
+| `codex` | Codex CLI with a ChatGPT login | `src/services/worker/CodexProvider.ts`, `docs/codex-provider.md` | **Drop** for now. Could return later as another CLI provider. |
+| No provider | Not possible: an LLM is required | - | **New**: the `none` provider builds observations and summaries from the event itself (4.4). It is the default, so nothing is required at install time. |
+| Quota fallback, paid-send budget, cmem 402 handling | `CLAUDE_MEM_QUOTA_FALLBACK_*`, `paid-send-budget.ts`, `cmem-cap-probe.ts` | | **Change**: a provider chain from config (for example `ollama` then `none`). Quota and auth errors pause, see 3.4. |
+
+### 3.7 Database schema and migrations
+
+claude-mem keeps one SQLite file, `~/.claude-mem/claude-mem.db`. Its schema is
+built by about 60 `ensure*`/`add*` methods run in the `SessionStore`
+constructor (`src/services/sqlite/SessionStore.ts:291-378`), recording
+versions in `schema_versions` (latest 77). FTS5 tables are created by
+`SessionSearch` (`src/services/sqlite/SessionSearch.ts:280-330`). Pragmas:
+`busy_timeout`, `foreign_keys = ON`, `synchronous = NORMAL`
+(`src/services/sqlite/connection.ts:133-139`).
+
+The exact v77 schema was generated by running claude-mem's own `SessionStore`
+under a temporary HOME. It is saved as
+`crates/cmem-storage/tests/fixtures/claude-mem-v77-schema.sql`. It has 45
+tables. Decisions:
+
+| claude-mem table | What it holds | Decision |
+|---|---|---|
+| `sdk_sessions` | One row per agent session: `content_session_id` (agent's id), `memory_session_id`, project, platform, first prompt, status, prompt counter, cwd | **Keep** as `sessions`. `memory_session_id` is always set (claude-mem fills it later from the SDK). |
+| `observations` | The compressed records, plus sync, reinforcement and dedup columns | **Keep** as `observations` with the same content columns. Sync and reinforcement columns go to `extra` on import. |
+| `session_summaries` | Summaries | **Keep** as `summaries`. |
+| `user_prompts`, `private_prompt_turns` | Prompts; turns that were entirely private | **Keep**, merged into `user_prompts` with an `is_private` flag. |
+| `observation_files` | Path index | **Keep** with a `kind` (read or modified). |
+| `tool_uses`, `committed_observation_tool_uses` | Raw tool events and "already observed" marks | **Keep** `tool_events` (optional, off by default). The commit marks are replaced by the queue's dedup index. |
+| `pending_messages` | Legacy queue | **Change**: new `pending_work` table (3.4). |
+| `observations_fts`, `session_summaries_fts` | FTS5, unicode61, external content with triggers | **Keep**, same columns and tokenizer. **Add** `user_prompts_fts` (claude-mem searches prompts with LIKE). |
+| `deleted_content_sessions`, `deleted_memory_sessions` + triggers | Stop a deleted session from coming back through sync | **Drop** (no sync). Kept as legacy rows on import. |
+| `sync_*` (10 tables) | Cloud sync | **Drop** (3.16). |
+| `media_*` (7 tables), `observation_media_links` | Image capture and cloud upload | **Drop** (3.15). |
+| `telegram_wrapups` | Telegram summaries | **Drop**. |
+| `token_df`, `dedup_meta`, `observation_dedup_candidates` | Opt-in near-duplicate review | **Drop** for now (exact dedup is kept through `content_hash`). |
+| `advisor_calls`, `deliverables`, `deliverable_review_*`, `remote_deliverable_reviews`, `work_state_entries` | Features dropped in 3.15 | **Drop**. |
+| `hook_spool_consumed`, `history_replay_receipts`, `workspace_prompt_sources` | Spool and import bookkeeping | **Drop**. |
+| `schema_versions` | Migration record | **Change**: `schema_migrations` plus `PRAGMA user_version`. |
+
+New tables: `embeddings` (local vectors), `legacy_rows` (verbatim rows from
+an import that have no typed table), `kv`.
+
+The importer keeps **everything**: rows of dropped tables go to
+`legacy_rows` as JSON; columns without a typed column go to the row's `extra`
+JSON column. The full map is `crates/cmem-storage/src/import_map.rs`, and a test
+checks it against the v77 fixture.
+
+The rewrite's own migrations are numbered SQL scripts
+(`crates/cmem-storage/src/migrations.rs`), each in one transaction. A database
+from a newer build is refused. Shipped migrations are never edited.
+
+### 3.8 Context injection
+
+| Item | claude-mem | Source | Decision |
+|---|---|---|---|
+| What is injected | A pointer to `~/.claude-mem/RULES-AND-TOOLS.md`, work state, the last reply (off), then per day: rows `<id> <time> <emoji> <title>`, summary rows `S<id> <request>`, the newest N with narrative or facts, then the last summary's fields | `src/services/context/ContextBuilder.ts`, `sections/*`, `formatters/AgentFormatter.ts`, `HeaderRenderer.ts`, `SummaryRenderer.ts` | **Keep** the timeline format (ids, times, type emoji, summary rows, last summary fields). **Change** the header: a short inline legend and tool hint instead of a pointer to a separate file. Work state dropped. |
+| Selection | 50 newest observations (`CLAUDE_MEM_CONTEXT_OBSERVATIONS`), 10 summaries (`_SESSION_COUNT`), filtered by the mode's types and concepts, main agent only, project and merged projects | `src/services/context/ObservationCompiler.ts:131-401`, `ContextConfigLoader.ts` | **Keep**, with the same defaults. |
+| Sizing | Hard limit of 10,000 characters; render, measure, drop narratives, then the last summary, then halve counts; binary search | `src/services/context/ContextBudget.ts` | **Keep** the 10,000 character limit and the order of reductions. |
+| Reinforcement ranking | ACT-R re-ranking, off by default (`CLAUDE_MEM_REINFORCE_ALPHA=0`) | `src/services/reinforcement/` | **Drop** for now. `relevance_count` is stored for later ranking. |
+| Terminal banner | Coloured copy in `systemMessage` | `src/cli/handlers/context.ts:835` | **Keep**, short and optional. |
+| Notices | Onboarding, stale OAuth, cmem gateway fallback, trial days, release notes | `src/cli/handlers/context.ts` | **Drop** all but a one-line "worker queue has N failed items" warning. |
+| File context (PreToolUse) | Up to 15 observations per file, one per session, ranked (+2 modified, +2 few files), dedup per session and file | `src/cli/handlers/file-context.ts`, `file-context-dedupe.ts` | **Keep**. The per-session dedup moves into `kv`. |
+| `CLAUDE.md` / rules files | Writes a `<claude-mem-context>` block into `CLAUDE.md`, Cursor rules, AGENTS.md for some hosts; off for Claude Code (`CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED=false`) | `src/utils/context-injection.ts` | **Drop** for Claude Code. Revisit with the other agents (3.13). |
+
+### 3.9 Search and MCP tools
+
+The MCP server is `src/servers/mcp-server.ts` (28 tools, visibility rules in
+`mcp-tool-visibility.ts`). The core workflow is search, then timeline, then
+get_observations. Decisions:
+
+| Tool | Parameters (claude-mem) | Decision |
+|---|---|---|
+| `search` | `query`, `limit` (20), `project`, `type` (`observations\|sessions\|prompts\|<obs type>`), `obs_type`, `dateStart`, `dateEnd`, `offset`, `orderBy` | **Keep** name, parameters and index format (`\| ID \| Time \| T \| Title \| Read \|` table, `S` and `P` ids). `deep`, `projectId`, `platformSource` dropped. |
+| `timeline` | `anchor` (id, `S<id>` or ISO time), `query`, `depth_before`, `depth_after`, `project` | **Keep**. |
+| `get_observations` | `ids` (up to 100), `orderBy`, `limit`, `project` | **Keep**. |
+| `save_memory` | `text`, `title`, `project`, `metadata` | **Keep**. |
+| `important_workflow` | none: help text | **Keep**. |
+| `get_tool_uses` | `ids`, `limit`, `project` | **Keep**, only when raw capture is on. |
+| `session_start_context` | `project`, `full` | **Keep**. |
+| `dumb_search` | one call that returns details | **Drop**: `search` plus `get_observations` covers it. |
+| `smart_search`, `smart_outline`, `smart_unfold` | tree-sitter code navigation | **Drop**: not memory, and needs a downloaded tool. Could be a later add-on. |
+| `build_corpus` and 5 corpus tools | "knowledge agents" on saved corpora | **Drop** (LLM-heavy, niche). |
+| `work_state_*`, `team_*`, `get_review_stack`, `import_review_cards`, `observation_*` | dropped features | **Drop**. |
+
+Search engine:
+
+| Item | claude-mem | Source | Decision |
+|---|---|---|---|
+| Keyword | FTS5 on observations and summaries; every word quoted and ANDed; then substring LIKE for CJK and Thai; then ANY-word with document-frequency pruning; prompts by LIKE | `src/services/sqlite/SessionSearch.ts:520-830`, `search-query.ts` | **Keep** the same steps. Prompts get FTS5 too. |
+| Vector | Chroma via `uvx chroma-mcp==0.2.6`, all-MiniLM-L6-v2 ONNX, one shared collection; documents per field | `src/services/sync/ChromaMcpManager.ts`, `ChromaSync.ts:609-923` | **Change**: in-process. Vectors in the `embeddings` table, the same model family run locally (4.5). No Python, no `uvx`, no server. One vector per observation (title, subtitle, narrative and facts joined) instead of one per field. |
+| Hybrid | Reciprocal rank fusion, k = 60, keyword top 100; 90-day window without dates | `src/services/worker/search/SearchOrchestrator.ts`, `src/shared/reciprocal-rank-fusion.ts` | **Keep** RRF k = 60 and the 90-day default window. |
+| No model | Chroma off: SQLite only | | **Keep**: keyword search always works with no model downloaded. |
+
+### 3.10 Web viewer
+
+| Item | claude-mem | Source | Decision |
+|---|---|---|---|
+| Classic viewer (`/viewer`) | React 19 bundle: memory feed with project and type filters, sessions, session detail, context preview, settings, logs; SSE `/stream` with `new_observation`, `new_summary`, `new_prompt`, `processing_status` and more | `src/ui/viewer/`, `src/services/worker/http/routes/ViewerRoutes.ts:227-239`, `hooks/useSSE.ts:211-273` | **Keep** the features (feed, filters, sessions, context preview, queue status, logs, read-only settings), as plain HTML, CSS and a little JS embedded in the binary. No Node build. |
+| My Work (`/`) | Vite + React app with LLM "judges", focus areas, review stack, setup funnel with checkout, cloud sample mode | `src/ui/my-work/`, `src/services/work-view/` (86 files) | **Drop**: tied to paid and cloud features, and runs extra LLM calls. |
+| GitHub stars badge, promo links | Browser calls `api.github.com`; cmem.ai promos | `src/ui/viewer/hooks/useGitHubStars.ts:78`, `constants/promo.ts` | **Drop** (network, promotion). |
+
+### 3.11 Settings
+
+claude-mem has about 300 settings (`src/shared/SettingsDefaultsManager.ts:563-922`)
+in `~/.claude-mem/settings.json` (all defaults written on first run, mode
+0600), each overridable by an env variable of the same name. Data directory:
+`CLAUDE_MEM_DATA_DIR`, else `~/.claude-mem` (`src/shared/paths.ts:129-157`).
+
+**Change**: one TOML file, `<data>/config.toml`, with only the settings that
+exist in the rewrite, each documented, and only non-default values written.
+Env overrides use `CLAUDE_MEM_RS_<SECTION>_<KEY>`. `claude-mem-rs config show`
+prints the effective config and where each value came from. Settings kept
+(with claude-mem's name in brackets) are listed in 4.3.
+
+### 3.12 Privacy
+
+| Item | claude-mem | Source | Decision |
+|---|---|---|---|
+| Tag stripping | Removes `private`, `claude-mem-context`, `system_instruction`, `system-instruction`, `persisted-output`, `system-reminder` blocks (nested, balanced; unclosed left alone) | `src/utils/tag-stripping.ts:5-140` | **Keep** the same tags and rules. **Add** `claude-mem-rs-context` (our own injected block). |
+| Where | Tool input/response JSON, prompts, last assistant message, before clipping | `src/services/worker/http/shared.ts:397-402`, `SessionRoutes.ts:947`, `summarize.ts:194` | **Change**: in the hook process, before anything is written to disk or sent anywhere. |
+| Private prompt | Empty after stripping: turn stored without text, no observations or summary for that turn | `src/services/worker/validation/PrivacyCheckValidator.ts` | **Keep**. |
+| Secret redaction | Off by default; about 40 built-in patterns (AWS, GitHub, OpenAI, Anthropic, Slack, JWT, PEM, Stripe, ...), optional generic patterns, custom regexes; `<redacted type='name'/>` | `src/utils/redaction.ts:116-363` | **Change**: **on by default**, same marker format, same built-ins plus generic `KEY=value` patterns for names containing `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`. Applied before storage and before any provider call. |
+| Excluded projects | `CLAUDE_MEM_EXCLUDED_PROJECTS` globs | `src/shared/should-track-project.ts` | **Keep**. |
+| Own tools not observed | `memory_*`, search tools | `src/shared/memory-retrieval-tools.ts:18` | **Keep** (our MCP tool names). |
+
+### 3.13 Integrations for other agents
+
+From `src/services/integrations/`, `src/cli/adapters/`, `src/integrations/`:
+
+| Agent | How claude-mem captures | Decision |
+|---|---|---|
+| Codex CLI | `~/.codex/hooks.json` user hooks, adapter `codex.ts`; MCP in `config.toml` | **Later** (step 5, see 7). Adapter is small. |
+| Cursor | `~/.cursor/hooks.json`, rules file `.cursor/rules/claude-mem-context.mdc` | **Later**. |
+| Gemini CLI, Antigravity | `~/.gemini/settings.json` hooks | **Later**. |
+| Windsurf | `~/.codeium/windsurf/hooks.json` | **Later**. |
+| OpenCode, OpenClaw, OMP, Pi, Hermes, DSH | In-process plugins in JS or Python calling the worker's REST API | **Later**, through `POST /api/v1/events`. They need no Rust code, only docs. |
+| Transcript watcher | Tails JSONL (and zstd) transcripts with a schema config | `src/services/transcripts/` | **Later**: a generic way to support any agent. |
+| Devin, Kimi, ZCode, MCode, Muse, Qoder, T3, Grok, Aider, Copilot, Goose, Roo, Warp, Zed | Niche hook or MCP-only setups | **Drop** for now. MCP-only hosts work with `claude-mem-rs mcp`. |
+| cowork "cmem-pro", Eve template | Send everything to cmem.ai | **Drop** (hosted, paid). |
+| iMessage observer (Photon line is paid), Telegram and Notion exporters | | **Drop**. |
+
+The Rust hook takes an adapter name (`claude-mem-rs hook <agent> <event>`),
+so adding an agent is one input mapping. A `raw` adapter accepts our own
+event JSON for scripts.
+
+### 3.14 Everything that needs an account, a paid service, telemetry or the network
+
+| Feature | What it does | Default in claude-mem | Source | Decision |
+|---|---|---|---|---|
+| PostHog telemetry | Events to `us.i.posthog.com` (worker start with DB counts, searches, hook failures, installs, ...); error capture | **On** (opt-out) | `src/services/telemetry/*`, `common.ts:21` | **Drop.** No telemetry code at all. |
+| Telemetry backfill, setup funnel | History rollups and funnel events to PostHog | Follows consent | `src/services/telemetry/backfill.ts`, `docs/setup-funnel-analytics.md` | **Drop.** |
+| cmem.ai inference gateway ("CMEM credit") | Paid hosted observer; 402 `allowance_exhausted` falls back to the Anthropic plan | Interactive installer default | `src/shared/cmem-gateway.ts`, `cmem-cap-probe.ts` | **Drop.** |
+| Installer OAuth pairing, email waitlist, trial countdown | Sends a usage summary or email to cmem.ai | Opt-in | `src/npx-cli/commands/install.ts:1995-2630` | **Drop.** |
+| Cloud Sync | Pushes every row to `sync.cmem.ai`; realtime via Supabase | Off | `src/services/sync/*` | **Drop.** A self-hosted shared server (Docker) covers "one memory for several machines". |
+| TeamBrain, cloud work view, cloud media | cmem.ai team and cloud features | Off | `TeamBrainRoutes.ts`, `src/services/media/cloud.ts` | **Drop.** |
+| Auto-update | Reads `promoted-release.json` from GitHub, runs `npx claude-mem update` | **On** | `src/services/auto-update/*` | **Drop.** Updates are the user's choice (`cargo install`, release binary, image tag). |
+| Chroma via `uvx` | Downloads Python packages and an ONNX model on first use | **On** | `src/services/sync/ChromaMcpManager.ts:131-194` | **Change**: in-process vectors; the model is fetched only by `claude-mem-rs models fetch`. |
+| Bun and uv bootstrap | Installer downloads them | At install | `src/npx-cli/install/setup-runtime.ts` | **Drop** (one binary). |
+| tree-sitter CLI download | For smart_* tools and the read gate | On demand | `src/services/smart-file-read/` | **Drop**. |
+| Default observer | Claude Agent SDK on the user's login, or API keys | Required | `src/services/worker/ClaudeProvider.ts` | **Change**: default `none`; local endpoints or `claude -p` by choice. |
+| GitHub stars in the viewer | Browser call to `api.github.com` | On | `useGitHubStars.ts` | **Drop.** |
+| Telegram, Notion, Photon | Outbound notifications and a paid iMessage line | Opt-in | `TelegramNotifier.ts`, `NotionExporter.ts`, `src/integrations/imessage-observer/` | **Drop.** |
+| Licence keys | None found | | | Nothing to drop. |
+
+### 3.15 Other features
+
+| Feature | Source | Decision |
+|---|---|---|
+| Work state (`work_state_*` tools, "still open" list) | `src/services/sqlite/work-state.ts`, `WorkStateRenderer.ts` | **Drop.** Agents have their own todo tools. |
+| Deliverables, advisor-call capture | `src/cli/deliverables-capture.ts`, `advisor_calls` | **Drop.** |
+| Media capture (screenshots to WebP, cloud upload) | `src/services/media/` | **Drop.** Images are replaced by a marker, as in the observer prompt. |
+| Reinforcement ranking | `src/services/reinforcement/` | **Drop** for now. |
+| Near-duplicate review (IDF cosine) | `src/services/dedup/` | **Drop** for now; exact dedup kept. |
+| Mods: auto-clear, session-start card | `src/mods/` | **Drop.** |
+| Claude auto-memory ingest | `src/services/memory/` | **Drop.** |
+| Chat history import (ChatGPT, Claude, Codex exports via Ollama) | `src/services/history-import/` | **Drop** for now; the claude-mem importer is the migration path. |
+| Prompt import scan | `src/services/prompt-import/` | **Drop.** |
+| Backup and restore (local SQLite snapshots) | `src/services/backup/` | **Keep** as `claude-mem-rs backup` (SQLite online backup API). |
+| Postgres "server runtime" with BullMQ, better-auth, pgvector | `src/server/`, `src/storage/postgres/`, `docs/server.md` | **Drop.** The same binary in Docker, with SQLite and a token, is the shared server. |
+| Project merge (worktree joins repo) | `POST /api/projects/merge`, `project-read-keys.ts` | **Keep** (`merged_into_project`). |
+| Project naming (path, git remote, environments, worktrees) | `src/utils/project-name.ts` | **Keep** path-based naming with worktree handling; git-remote naming as an option. |
+| npx CLI (`install`, `start`, `stop`, `status`, `doctor`, `search`, `backup`, ...) | `src/npx-cli/index.ts:220-500` | **Keep** the useful subset as `claude-mem-rs` subcommands (4.7). |
+
+### 3.16 Licensing
+
+claude-mem is Apache-2.0, "Copyright 2026 Alex Newman" (`LICENSE`, `NOTICE`).
+`docs/license.md` and `docs/ip-boundary.md` reserve hosted cloud, team sync and
+enterprise features outside the public code; the rewrite does not implement
+any of them. Some bundled pieces are MIT (pi-mem, TypeBox, JSON5); the rewrite
+does not copy them. The rewrite is Apache-2.0 with a `NOTICE` that credits
+claude-mem. Prompt text and mode JSON taken from claude-mem are covered by
+that notice.
+
+## 4. Rust design
+
+### 4.1 Crates
+
+A Cargo workspace. Crates are internal and prefixed `cmem-`; the one binary
+is `claude-mem-rs`.
+
+| Crate | Purpose | Step |
+|---|---|---|
+| `cmem-storage` | SQLite schema, migrations, FTS5, typed access, queue, embeddings table, import map | 1 (done) |
+| `cmem-core` | Config, data directory, project naming, tag stripping and redaction, event and payload types, modes, prompt building and XML parsing | 2 |
+| `cmem-providers` | `Compressor` trait; `openai-compatible`, `claude-cli`, `none` | 2 |
+| `cmem-worker` | Queue runner, HTTP API (axum on tokio), context builder, lock and lifecycle | 2 |
+| `cmem-hooks` | Hook adapters (`claude-code`, `raw`), hook handlers, output envelopes | 2 |
+| `cmem-search` | Keyword, vector and hybrid search; `Embedder` trait; ONNX embedder (feature `onnx`) | 3 |
+| `cmem-mcp` | MCP server over stdio | 3 |
+| `cmem-import` | claude-mem database importer | 4 |
+| `cmem-viewer` | Embedded HTML viewer and SSE | 4 |
+| `claude-mem-rs` | The binary: `clap` CLI tying it together | 2 to 4 |
+
+Dependencies agreed: Rust stable, tokio, axum, rusqlite (bundled, FTS5),
+`rmcp` (official MCP SDK) or a small stdio JSON-RPC, clap. No `unsafe` code
+(`unsafe_code = "forbid"` in the workspace).
+
+### 4.2 Main types
+
+Storage (exists, `crates/cmem-storage/src/model.rs`, `queue.rs`):
+`Session`, `Observation`, `Summary`, `UserPrompt`, `ToolEvent`, `WorkItem`,
+`Embedding`, `ProjectScope`, `DocKind`, `FtsQuery`, `RetryPolicy`.
+`Store` owns the connection; `Db` is the view with every operation, usable
+inside a transaction.
+
+Core (step 2):
+
+```rust
+/// One normalized hook event, whatever agent sent it.
+enum HookEvent {
+    SessionStart { session: SessionRef, source: StartSource },
+    UserPrompt { session: SessionRef, prompt: String },
+    ToolUse { session: SessionRef, tool_use_id: Option<String>, tool_name: String,
+              input: serde_json::Value, response: serde_json::Value, failed: bool,
+              agent: Option<AgentRef> },
+    FileContext { session: SessionRef, paths: Vec<PathBuf> },
+    Stop { session: SessionRef, last_assistant_message: Option<String> },
+    SubagentStop { session: SessionRef, agent: AgentRef },
+    SessionEnd { session: SessionRef },
+}
+struct SessionRef { platform: String, content_session_id: String, cwd: PathBuf }
+
+/// What a hook prints. Always exit code 0.
+struct HookOutput { additional_context: Option<String>, system_message: Option<String>,
+                    event_name: &'static str }
+
+/// The parsed model output, same fields as claude-mem.
+struct ParsedObservation { obs_type, title, subtitle, facts, narrative, concepts,
+                           files_read, files_modified }
+struct ParsedSummary { request, investigated, learned, completed, next_steps, notes, skipped }
+```
+
+### 4.3 Data directory and config
+
+Default data directory: `~/.claude-mem-rs` (`CLAUDE_MEM_RS_DATA_DIR`
+overrides). It is separate from `~/.claude-mem` so the two never touch each
+other. Layout:
+
+```
+~/.claude-mem-rs/            mode 0700
+  config.toml                settings (optional; defaults apply without it)
+  memory.db                  SQLite (+ -wal, -shm)
+  worker.lock                advisory lock, held by the running worker
+  worker.json                pid, port, version, start time
+  token                      API token, mode 0600
+  logs/worker.log            rotated by size, 3 files kept
+  modes/                     user modes (code is built in)
+  models/<name>/             embedding model, only after `models fetch`
+  backups/                   `backup` output
+```
+
+`config.toml` (every key optional; values shown are the defaults):
+
+```toml
+[capture]
+skip_tools = ["ListMcpResourcesTool", "SlashCommand", "Skill", "TodoWrite", "AskUserQuestion"]  # CLAUDE_MEM_SKIP_TOOLS
+skip_subagents = false              # CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS
+excluded_projects = []              # CLAUDE_MEM_EXCLUDED_PROJECTS (globs)
+raw_tool_events = false             # store redacted raw tool input/output (tool_events)
+mode = "code"                       # CLAUDE_MEM_MODE
+
+[privacy]
+redact = true                       # CLAUDE_MEM_REDACT_ENABLED (default changed: on)
+custom_patterns = []                # CLAUDE_MEM_REDACT_CUSTOM_PATTERNS: [{name, regex}]
+
+[provider]
+chain = ["none"]                    # tried in order, e.g. ["ollama", "none"]
+timeout_secs = 180                  # CLAUDE_MEM_LLM_TIMEOUT_MS
+on_quota = "pause"                  # or "discard"
+pause_minutes = 30
+
+[provider.ollama]                   # any name; kind decides the code
+kind = "openai-compatible"
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:7b"
+api_key_env = ""                    # name of an env var, never the key itself
+
+[provider.claude]
+kind = "claude-cli"
+command = "claude"
+model = "haiku"
+
+[queue]
+max_attempts = 3
+max_age_hours = 24
+concurrency = 2                     # CLAUDE_MEM_MAX_CONCURRENT_AGENTS
+
+[context]
+observations = 50                   # CLAUDE_MEM_CONTEXT_OBSERVATIONS
+full_count = 0                      # CLAUDE_MEM_CONTEXT_FULL_COUNT
+full_field = "narrative"            # CLAUDE_MEM_CONTEXT_FULL_FIELD
+sessions = 10                       # CLAUDE_MEM_CONTEXT_SESSION_COUNT
+show_last_summary = true            # CLAUDE_MEM_CONTEXT_SHOW_LAST_SUMMARY
+max_chars = 10000                   # claude-mem CONTEXT_OUTPUT_LIMIT
+file_context = true                 # PreToolUse file timeline
+semantic_inject = false             # CLAUDE_MEM_SEMANTIC_INJECT
+
+[search]
+embedder = "auto"                   # "auto" (use the model if fetched), "off"
+model = "all-MiniLM-L6-v2"
+recency_days = 90                   # CLAUDE_MEM_SEARCH_RECENCY_DAYS
+
+[worker]
+bind = "127.0.0.1"                  # CLAUDE_MEM_WORKER_HOST
+port = 0                            # 0 = any free port
+idle_exit_minutes = 10              # CLAUDE_MEM_IDLE_EXIT_SEC (default changed)
+url = ""                            # set to use a remote worker (Docker server)
+```
+
+### 4.4 Provider traits
+
+```rust
+#[async_trait]
+pub trait Compressor: Send + Sync {
+    /// Name for logs and the `generated_by` column, e.g. "ollama:qwen2.5-coder:7b".
+    fn id(&self) -> String;
+    async fn observe(&self, job: &ObservationJob) -> Result<Vec<ParsedObservation>, ProviderError>;
+    async fn summarize(&self, job: &SummaryJob) -> Result<Option<ParsedSummary>, ProviderError>;
+}
+
+pub enum ProviderError {
+    Unavailable(String),          // connection refused, binary missing: try next in chain
+    RateLimited { retry_after: Option<Duration> },
+    Quota(String),                // pause or discard (config)
+    Auth(String),                 // pause; tell the user once
+    BadOutput(String),            // retry once, then next in chain
+    Timeout,
+    Other(String),
+}
+```
+
+- **`openai-compatible`**: `POST {base_url}/chat/completions` with the system
+  prompt (mode text) and the item. Works with Ollama, llama.cpp `llama-server`,
+  LM Studio and vLLM. No key unless `api_key_env` names one.
+- **`claude-cli`**: runs `claude -p --output-format json --model <m>` with the
+  prompt on stdin, no tools and no MCP servers, in a temporary working
+  directory, with `CLAUDE_MEM_RS_INTERNAL=1` set. Our hooks exit at once when
+  they see that variable, so the observer's own session is never recorded
+  (claude-mem solves the same loop with a separate observer project,
+  `OBSERVER_SESSIONS_PROJECT` in `src/shared/paths.ts`). Killed on timeout.
+- **`none`**: deterministic, no model. Builds one observation per tool event:
+  type from the tool (`Edit`/`Write`/`MultiEdit`/`NotebookEdit` give `change`,
+  `Read`/`Grep`/`Glob`/`WebFetch`/`WebSearch` give `discovery`, a failed call
+  gives `bugfix` only when the next call on the same file succeeds, otherwise
+  `discovery`), title from the tool and its main argument ("Edited
+  src/login.rs", "Ran cargo test (failed)"), facts from the arguments and the
+  first lines of the result, files from known path arguments, narrative from
+  the redacted, cut input and output. Summaries: request from the turn's
+  prompt, investigated from files read, completed from files changed and
+  commands run, notes from the last assistant message (cut). Everything is
+  searchable by keyword. Read-only noise (a `Read` of a file already read in
+  the session) is skipped.
+
+Embeddings (step 3):
+
+```rust
+pub trait Embedder: Send + Sync {
+    fn model_id(&self) -> &str;     // stored in embeddings.model
+    fn dim(&self) -> usize;
+    fn embed(&self, texts: &[&str]) -> anyhow::Result<Vec<Vec<f32>>>;
+}
+```
+
+- `OnnxEmbedder` (cargo feature `onnx`, on by default): all-MiniLM-L6-v2
+  (Apache-2.0, 384 dimensions, the same model claude-mem uses through Chroma),
+  run in-process with a pure-Rust ONNX runtime (`tract-onnx`) and the
+  `tokenizers` crate. No system library and no download at build time. Step 3
+  benchmarks it; if it is too slow, `ort` with a statically linked runtime or
+  `candle` is the fallback, recorded as a decision.
+- The model is downloaded only by `claude-mem-rs models fetch`, from its
+  original public source (`huggingface.co/sentence-transformers/all-MiniLM-L6-v2`),
+  checked against a pinned SHA-256, with its licence saved next to it and
+  listed in the docs.
+- `FakeEmbedder` for tests: deterministic hashed bag of words, 64 dimensions.
+
+### 4.5 Search design (step 3)
+
+1. **Scope**: every query has a `ProjectScope` (current project and the
+   projects merged into it). `All` only on request.
+2. **Keyword**: FTS5 bm25 with all words required; if empty, any word; if the
+   query is CJK or Thai, substring LIKE; the same steps as claude-mem.
+3. **Vector**: if an embedder is loaded, embed the query and compare it with
+   the scope's vectors by cosine, brute force. 100,000 observations of 384
+   floats is 150 MB to scan, which is far above typical use; per-project
+   scopes are much smaller. If a project grows past that, `sqlite-vec` is the
+   recorded next step.
+4. **Hybrid**: reciprocal rank fusion (k = 60) of the two lists, ties to the
+   newer row, as in claude-mem.
+5. **Missing vectors** are filled in the background by the worker
+   (`observations_missing_embedding`).
+6. The output formats of `search`, `timeline` and `get_observations` follow
+   claude-mem's text formats (`src/services/worker/FormattingService.ts`,
+   `src/shared/progressive-search.ts`), so prompts and skills written for claude-mem work.
+
+### 4.6 Process model
+
+```
+Claude Code ──hook──▶ claude-mem-rs hook claude-code <event>   (short-lived)
+                        │ strips tags, redacts
+                        │ SessionStart / PreToolUse: reads SQLite, prints context
+                        │ UserPromptSubmit: session + prompt rows
+                        │ PostToolUse / Stop: INSERT into pending_work
+                        ▼
+                     memory.db (WAL) ◀───── claude-mem-rs mcp (stdio, per Claude session)
+                        ▲
+                        │ claim / complete
+                     claude-mem-rs worker (background, one per data dir)
+                        │ provider chain: openai-compatible │ claude-cli │ none
+                        │ embeddings, HTTP API, viewer, SSE
+```
+
+- **Hooks reach the database directly.** A hook is the same binary. It opens
+  the SQLite file (WAL, 5 s busy timeout), writes, and exits. Context at
+  SessionStart is computed in the hook, so a session starts with memory even
+  when no worker runs. Target: under 30 ms per hook on a warm cache.
+- **The worker is needed only for compression, embeddings and the viewer.**
+  After queuing work, a hook checks `worker.lock`. If no worker holds it, the
+  hook starts `claude-mem-rs worker` detached (own process group via the safe
+  `CommandExt::process_group(0)`, stdio to the log file) and returns without
+  waiting. If one runs, it sends `POST /api/v1/nudge` with a 200 ms timeout.
+- **One worker per data directory.** The worker takes an exclusive advisory
+  lock on `worker.lock` at start. A second worker fails to lock and exits 0.
+  The OS drops the lock when the process dies, whatever the cause.
+- **Start-up**: lock, open the store (migrations), `recover_queue` (all
+  `processing` items go back to `pending`; items past `max_age` are marked
+  failed), write `worker.json`, start the HTTP server, start N queue runners.
+- **Queue runners**: `claim_next` with a lease (default 5 minutes, renewed
+  while the provider works). On success, one transaction stores the
+  observations, links the tool event and calls `complete_work`. On error,
+  `fail_work` (backoff) or `release_work` (provider paused).
+- **Stop**: SIGTERM or SIGINT, `POST /api/admin/shutdown`, or idle exit.
+  Runners stop taking work, in-flight provider calls get 10 s, then their
+  items are released. A `claude -p` child is in the worker's process group
+  and is killed with it.
+- **Crash**: nothing is lost. Items in `processing` come back at the next
+  start (or when their lease runs out, if a second process looks). A result
+  is stored in the same transaction as the item's removal, so it is stored
+  once.
+- **Remote (Docker) mode**: when `worker.url` is set, hooks send events with
+  `POST {url}/api/v1/events` and fetch context with `GET {url}/api/context/inject`,
+  with the token. The server binds `0.0.0.0` only with a token configured.
+- **MCP**: `claude-mem-rs mcp` is started by Claude Code over stdio. It
+  reads the database directly. `save_memory` writes directly. Query
+  embedding loads the model lazily in the MCP process if it is present.
+
+### 4.7 CLI (`claude-mem-rs`)
+
+```
+hook <agent> <event>          hook entry point (stdin JSON, stdout JSON, exit 0)
+worker [--foreground]         run the worker; `worker stop`, `worker status`
+mcp                           MCP server on stdio
+search <query> [--project]    keyword/hybrid search from the terminal
+context [--project]           print what SessionStart would inject
+queue [stats|list|retry|clear]
+config [show|path|init]
+models fetch [<name>]         download the embedding model (explicit, only here)
+import claude-mem [<db>]      import a claude-mem database (read-only on the source)
+backup [<file>]
+install claude-code [--print] write or print the Claude Code plugin files
+doctor                        check data dir, database, worker, provider reachability
+```
+
+## 5. Improvements over claude-mem
+
+Each one is a stated change in behaviour.
+
+| # | Improvement | Reason |
+|---|---|---|
+| 1 | No telemetry, no auto-update, no hosted gateway, no cloud sync, no promotions | Goal 1. claude-mem sends telemetry by default (`src/services/telemetry/consent.ts:46-60`) and auto-updates by default (`SettingsDefaultsManager.ts:919`). |
+| 2 | Works with no LLM (`none` provider, the default) | Goal 1: nothing to pay for or set up. claude-mem needs a provider (`src/services/worker/provider-dispatch.ts`). |
+| 3 | Local vectors in SQLite; keyword search with no model | No Python, `uvx` or Chroma process (`ChromaMcpManager.ts`), no download unless asked. |
+| 4 | One static binary | No Bun, Node or npm at run time; no installer that downloads runtimes. |
+| 5 | Durable, bounded queue | claude-mem drops every event that arrives while the worker is down or busy past 5 minutes, and everything buffered on a crash (`observer-lifecycle.md`). Ours keeps them, with attempt and age limits so an outage never turns into an unbounded LLM backlog. |
+| 6 | Hooks write to SQLite and read context themselves | Context works with no worker; capture does not depend on a 250 ms HTTP deadline (`CLAUDE_MEM_HOOK_HANDOFF_TIMEOUT_MS`). Fewer moving parts. |
+| 7 | No orphan or zombie processes by design | No Chroma or SDK child pool; one lock released by the OS; children in the worker's process group; idle exit on by default. claude-mem needs an orphan sweep and port reclaim (`src/supervisor/orphan-chroma-sweep.ts`, `src/shared/port-reclaim.ts`). |
+| 8 | Redaction on by default, in the hook, before storage and before any provider | claude-mem's redaction is off by default (`CLAUDE_MEM_REDACT_ENABLED=false`) and runs in the worker. |
+| 9 | API token always required (except health) | claude-mem's API trusts any local process by default (`src/services/worker/http/middleware.ts`). A local web page or process could read all memory. |
+| 10 | Per-project isolation as an API rule | Every read takes a `ProjectScope`; an empty scope sees nothing, never everything (tested in `crates/cmem-storage/tests/records.rs`). |
+| 11 | One TOML config with only real settings | claude-mem writes about 300 keys to `settings.json` on first run. |
+| 12 | Explicit schema migrations, refusal of a newer database | claude-mem's constructor runs about 60 idempotent `ensure*` steps on every start. |
+| 13 | Prompts are FTS-searchable | claude-mem searches prompts with LIKE (`SessionSearch.ts`). |
+| 14 | Lower memory and start-up | Target: worker under 30 MB resident without the embedding model, hooks under 30 ms. Checked by a benchmark in step 4 against claude-mem under the same conditions. |
+| 15 | Real tests for the cost and crash rules | Queue recovery after a real process abort is tested (`crates/cmem-storage/tests/queue.rs`). |
+
+## 6. Test plan
+
+Rules for every test: no network, no API keys, no hosted LLM, no `claude -p`,
+no model download. Every test uses temporary directories for `HOME`,
+`CLAUDE_CONFIG_DIR` and the data directory. `cargo fmt --check`,
+`cargo clippy --all-targets -- -D warnings` and `cargo test` pass at the end
+of every step.
+
+**Unit and integration tests per crate.**
+
+- Storage (done, 32 tests): migrations from empty, step by step, rollback of a
+  bad migration, refusal of a newer schema; write and read of every table;
+  project scoping; FTS queries (ranking, escaping, triggers on update and
+  delete, integrity check, diacritics); queue order, dedup, backoff, max
+  attempts, lease loss, and recovery after a simulated crash and after a real
+  `abort()` of a child process; the import map against the v77 fixture; the
+  content hash against values computed with claude-mem's formula.
+- Core: tag stripping and redaction with claude-mem's own test inputs
+  (`tests/utils/redaction.test.ts`, `tests/utils/tag-stripping-quadratic.test.ts`);
+  the XML parser with the cases from claude-mem's parser tests (`tests/sdk/parser*.test.ts`); config loading.
+- Providers: `openai-compatible` against a local stub HTTP server (success,
+  bad output, 429, 401, timeout); `claude-cli` against a stub script placed on
+  `PATH` that prints canned JSON (never the real `claude`); `none` with golden
+  outputs.
+- Worker: queue runner with a fake provider (crash mid-item, pause on quota,
+  release on shutdown); HTTP API with and without token.
+- Search: keyword, vector with `FakeEmbedder`, hybrid fusion order.
+- MCP: JSON-RPC conversation tests over in-memory pipes.
+
+**Behaviour checked against claude-mem.** With
+[rust-anything](https://github.com/erkamyaman/rust-anything), read for this
+design (README, `docs/whole-apps.md`, `docs/STATUS.md`):
+
+- Its unit tools (`bridge`, `go`, `enable`) port one function at a time through
+  a native bridge. They do **not** fit: this rewrite changes the process model,
+  the queue and the providers on purpose, so most functions have no one-to-one
+  Rust twin.
+- Its black-box tools **do** fit where behaviour must match: `app record`
+  records any CLI (arguments, stdin, stdout, exit code, files) or HTTP server,
+  and `app replay --build "<command>"` checks another program against the
+  recording. We use them for:
+  1. **Hook envelopes**: each Claude Code event, with the worker down, through
+     `bun plugin/scripts/hook-service.cjs hook claude-code <event>`. Our hook
+     must print the same envelope and exit 0.
+  2. **Context and search output** on a seeded database: claude-mem's worker
+     with `CLAUDE_MEM_OBSERVER_ENABLED=false`, `CLAUDE_MEM_CHROMA_ENABLED=false`,
+     `CLAUDE_MEM_AUTO_UPDATE=false`, `DO_NOT_TRACK=1`, recorded with
+     `app record --http --sandbox` (no network, so no paid API can be called)
+     and `--db-dump "sqlite3 claude-mem.db .dump"`. Requests: `context/inject`,
+     `search`, `timeline`, `observations/batch`, `observations/by-file`. Known
+     differences (header line, ids, dropped notices) are written in a
+     `known-diffs` file with the reason, never silently.
+- `rust-anything setup` (edits global agent config) is never run. The tool is
+  installed with `cargo install rust-anything` and run only inside this
+  repository and `.reference/`, with a temporary `HOME`. Recordings are copied
+  into `tests/parity/` and committed; replays run in CI without Bun.
+- If the recorder does not work for a case, the same checks are written by
+  hand as golden-file tests from outputs captured once by running the
+  original under a temporary HOME.
+
+**End to end (step 4).** A test script with a temporary HOME runs the binary
+as Claude Code would: SessionStart, UserPromptSubmit, a few PostToolUse
+events, Stop, SessionEnd; runs the worker with the `none` provider and with a
+stub OpenAI-compatible server; then checks the database, `context`, `search`
+and the MCP tools. A second run imports a claude-mem database built by the
+original's `SessionStore` (as the v77 fixture was) with seeded rows and checks
+counts, content and FTS.
+
+## 7. Steps 2 to 4
+
+The split given for this project holds, with these corrections from reading
+the source:
+
+- Context injection is a pure database read in the rewrite (4.6), so it
+  belongs with storage access in step 2 as planned, but it must not depend on
+  the worker.
+- Search output formats are needed by context injection (ids, types, emoji),
+  so the shared formatter lives in `cmem-core` (step 2), and step 3 reuses it.
+- The parity recordings (6) need claude-mem running under Bun; they are made
+  in step 2 for hooks and in step 3 for search, not only at the end.
+- Integrations for other agents are not in any step. They are proposed as a
+  step 5.
+
+**Step 2: hooks, worker, queue, providers, compression, context injection.**
+`cmem-core` (config, data dir, project naming, tag stripping, redaction,
+modes, prompt builder, XML parser, context formatter), `cmem-providers`
+(`openai-compatible`, `claude-cli`, `none`; stub-server tests), `cmem-hooks`
+(`claude-code` and `raw` adapters, all Claude Code events, envelopes,
+exit 0), `cmem-worker` (lock, lifecycle, queue runners, pause and retry,
+HTTP API with token, nudge, idle exit), context injection and file context,
+the `claude-mem-rs` binary with `hook`, `worker`, `context`, `queue`,
+`config`, `doctor`. Hook parity recordings.
+
+**Step 3: search, MCP server, CLI.** `cmem-search` (keyword with fallbacks,
+`Embedder`, `OnnxEmbedder` behind a feature, `FakeEmbedder`, brute-force
+vector search, RRF, background embedding in the worker, `models fetch` with
+pinned hashes), `cmem-mcp` (`search`, `timeline`, `get_observations`,
+`save_memory`, `important_workflow`, `get_tool_uses`,
+`session_start_context`, with claude-mem's formats), CLI `search` and
+`mcp`. Search parity recordings.
+
+**Step 4: viewer, packaging, importer, Docker, CI, README, end to end.**
+`cmem-viewer` (embedded HTML, SSE), Claude Code plugin packaging
+(`.claude-plugin/plugin.json`, `hooks/hooks.json` calling the binary,
+`.mcp.json`) and `install claude-code` (writes only into a directory the user
+names, or prints), `cmem-import` following `import_map.rs`
+(read-only on the source, idempotent, FTS rebuild, settings mapping),
+`backup`, Dockerfile (static binary, non-root, data volume, token required),
+GitHub Actions CI (fmt, clippy, test on Linux and macOS, parity replays),
+README with install and migration guide, the end-to-end test, the benchmark
+for improvement 14.
+
+**Proposed step 5: other agents.** Codex, Cursor, Gemini CLI and Windsurf
+hook adapters and installers; docs for OpenCode and other plugin hosts using
+`/api/v1/events`; the transcript watcher.
+
+## 8. Questions for the owner
+
+None of these block step 2; the defaults below are what later steps will do
+unless told otherwise.
+
+1. **Name.** The binary is `claude-mem-rs` and the data directory
+   `~/.claude-mem-rs`. The crates use the prefix `cmem-`, which is also the
+   brand of claude-mem's paid service (cmem.ai). A rename before publishing is
+   cheap now and expensive later.
+2. **Default provider.** `none` is the default so nothing is required. If the
+   owner prefers `claude-cli` as the default when `claude` is on `PATH`, that
+   would use their subscription quota for every tool event.
+3. **Integrations.** Step 5 (Codex, Cursor, Gemini, Windsurf) is a proposal,
+   not part of the four steps.
