@@ -570,7 +570,19 @@ pub enum ProviderError {
   LM Studio and vLLM. No key unless `api_key_env` names one.
 - **`claude-cli`**: runs `claude -p --output-format json --model <m>` with the
   prompt on stdin, no tools and no MCP servers, in a temporary working
-  directory, with `CMR_INTERNAL=1` set. Our hooks exit at once when
+  directory, with `CMR_INTERNAL=1` set. "No tools" is enforced in layers,
+  as claude-mem does in `src/sdk/hardened-options.ts`, because the prompt
+  carries tool output of the observed session and may hold a prompt
+  injection: `--tools=` (no built-in tools), `--disallowedTools=` with
+  claude-mem's deny list, `--permission-mode=dontAsk`,
+  `--setting-sources=` (none of the user's settings, so their allow rules,
+  default mode, hooks and MCP servers do not apply), `--strict-mcp-config`,
+  `--disable-slash-commands`, `--no-session-persistence` and
+  `--max-turns=1`. Each is one token and comes after `extra_args`;
+  `extra_args` that name any of these flags (or `--add-dir`, `--settings`,
+  `--mcp-config`, `--dangerously-skip-permissions` and similar) are refused.
+  claude-mem's `canUseTool` audit callback has no `claude -p` flag and is
+  not built. Our hooks exit at once when
   they see that variable, so the observer's own session is never recorded
   (claude-mem solves the same loop with a separate observer project,
   `OBSERVER_SESSIONS_PROJECT` in `src/shared/paths.ts`). Killed on timeout.
@@ -778,9 +790,12 @@ Providers and the chain:
   command is not on `PATH` is left out with a note shown by
   `cmr worker status` and `cmr doctor`. If nothing usable is left, the
   chain is `none`.
-- `claude -p` runs with `--output-format json --model <m> --max-turns 1
-  --strict-mcp-config`, the prompt on stdin, in a temporary directory, with
-  `CMR_INTERNAL=1`; `extra_args` adds flags. A reply with `is_error` or a
+- `claude -p` runs with `--output-format json --model <m>`, then
+  `extra_args`, then the lockdown flags of 4.4 (`observer_args` in
+  `crates/cmr-providers/src/claude_cli.rs`, pinned by its tests and by the
+  stub-script test that reads the child's argv), the prompt on stdin, in a
+  temporary directory, with `CMR_INTERNAL=1`. `extra_args` that would
+  loosen the lockdown make the provider unavailable with a message. A reply with `is_error` or a
   failed exit is classified as quota, auth or other from its text.
 - Order of handling for one item: each provider in turn; a paused provider
   is skipped. Bad output is retried once with the schema restated (in the

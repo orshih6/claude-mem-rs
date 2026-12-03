@@ -189,7 +189,7 @@ async fn openai_errors() {
 fn stub_script(dir: &std::path::Path, body: &str) -> String {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join("claude-stub");
-    std::fs::write(&path, format!("#!/bin/sh\ncat > \"$(dirname \"$0\")/stdin.txt\"\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\necho \"$CMR_INTERNAL\" > \"$(dirname \"$0\")/env.txt\"\n{body}\n")).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\ncat > \"$(dirname \"$0\")/stdin.txt\"\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args.txt\"\necho \"$CMR_INTERNAL\" > \"$(dirname \"$0\")/env.txt\"\n{body}\n")).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path.display().to_string()
 }
@@ -222,7 +222,24 @@ async fn claude_cli_stub_success() {
         Observed::Observations(_)
     ));
     let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
-    assert!(args.contains("-p --output-format json --model haiku"));
+    let args: Vec<&str> = args.lines().collect();
+    assert_eq!(
+        &args[..5],
+        ["-p", "--output-format", "json", "--model", "haiku"]
+    );
+    // The observer's lockdown reaches the child's argv (each flag one token).
+    for want in [
+        "--tools=",
+        "--permission-mode=dontAsk",
+        "--setting-sources=",
+        "--strict-mcp-config",
+        "--max-turns=1",
+    ] {
+        assert!(args.contains(&want), "child argv lacks {want}: {args:?}");
+    }
+    assert!(args
+        .iter()
+        .any(|a| a.starts_with("--disallowedTools=") && a.contains("Bash") && a.contains("Read")));
     assert_eq!(
         std::fs::read_to_string(dir.path().join("env.txt"))
             .unwrap()
@@ -255,6 +272,25 @@ async fn claude_cli_stub_errors() {
         Err(ProviderError::Timeout)
     ));
     assert!(t.elapsed() < Duration::from_secs(5));
+    // extra_args that would give tools back are refused, and the child is
+    // never started.
+    let dir = tempfile::tempdir().unwrap();
+    let script = stub_script(dir.path(), "echo should-not-run");
+    let pc = ProviderConfig {
+        kind: "claude-cli".into(),
+        command: Some(script),
+        extra_args: vec!["--permission-mode".into(), "bypassPermissions".into()],
+        ..Default::default()
+    };
+    let c = ModelCompressor {
+        model: ClaudeCli::new("claude", &pc, Duration::from_secs(5)),
+        mode: Mode::code(),
+    };
+    assert!(matches!(
+        c.observe(&job()).await,
+        Err(ProviderError::Unavailable(_))
+    ));
+    assert!(!dir.path().join("args.txt").exists());
     assert!(matches!(
         cli("/nonexistent/claude".into(), Duration::from_secs(1))
             .observe(&job())
