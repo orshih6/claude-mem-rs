@@ -639,6 +639,9 @@ pub fn ensure_worker(env: &HookEnv, exe: &Path) {
 /// Starts `cmr worker run` detached from the caller.
 pub fn spawn_worker(data: &DataDir, exe: &Path) -> std::io::Result<()> {
     data.ensure()?;
+    // The worker writes its log through stdout and stderr; it is rotated
+    // here, each time a worker starts.
+    cmr_core::paths::rotate_log(&data.worker_log_path());
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

@@ -830,3 +830,13 @@ pub fn viewer(data: DataDir, no_open: bool) -> Result<(), String> {
     }
     Ok(())
 }
+
+pub fn merge_project(data: DataDir, from: &str, into: &str) -> Result<(), String> {
+    if from.trim().is_empty() || into.trim().is_empty() || from == into {
+        return Err("give two different project names".into());
+    }
+    let store = open(&data)?;
+    let n = store.db().merge_project(from, into).map_err(err)?;
+    println!("{n} record(s) of {from} are now also read in {into}");
+    Ok(())
+}

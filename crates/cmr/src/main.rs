@@ -158,6 +158,9 @@ enum Cmd {
         #[command(subcommand)]
         from: ImportCmd,
     },
+    /// Let project INTO also read FROM's records (for example a worktree
+    /// that joined its main repository). Rows keep their own project.
+    MergeProject { from: String, into: String },
     /// Copy the database to a file (a consistent snapshot, mode 0600).
     Backup {
         /// Where to write it (default: <data>/backups/memory-<time>.db).
@@ -371,6 +374,7 @@ fn main() -> ExitCode {
             from: ImportCmd::ClaudeMem { path, dry_run },
         } => result(commands::import_claude_mem(data, &path, dry_run)),
         Cmd::Backup { file } => result(commands::backup(data, file)),
+        Cmd::MergeProject { from, into } => result(commands::merge_project(data, &from, &into)),
         Cmd::Viewer { no_open } => result(commands::viewer(data, no_open)),
         Cmd::Install { config_dir, print } => result(install::install(
             &data,

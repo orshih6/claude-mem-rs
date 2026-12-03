@@ -200,6 +200,12 @@ fn import_and_backup_commands() {
     let found = String::from_utf8(found.stdout).unwrap();
     assert!(found.contains("session cookie"), "{found}");
 
+    // Merge: "blog" records become readable from "shop".
+    let out = env.run(&["merge-project", "blog", "shop"]);
+    assert!(out.status.success(), "{out:?}");
+    let found = env.run(&["search", "RSS", "--project", "shop"]);
+    assert!(String::from_utf8_lossy(&found.stdout).contains("RSS feed"));
+
     let backup = env.tmp.path().join("b/memory-copy.db");
     let out = env.run(&["backup", backup.to_str().unwrap()]);
     assert!(out.status.success(), "{out:?}");

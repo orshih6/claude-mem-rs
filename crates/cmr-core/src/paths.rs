@@ -115,18 +115,23 @@ pub fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
 
 /// Appends one line to a log file, prefixed with a UTC timestamp. Errors are
 /// ignored: logging never breaks a hook.
-pub fn append_log(path: &Path, line: &str) {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // Keep logs bounded: rotate at 5 MB, keep one old file.
+/// Keeps a log bounded: past 5 MB it becomes `<name>.log.1` (replacing an
+/// older one) and a new file starts.
+pub fn rotate_log(path: &Path) {
     if std::fs::metadata(path)
         .map(|m| m.len() > 5 * 1024 * 1024)
         .unwrap_or(false)
     {
         let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
+}
+
+pub fn append_log(path: &Path, line: &str) {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    rotate_log(path);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
