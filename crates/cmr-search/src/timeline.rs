@@ -86,18 +86,62 @@ pub fn items_around(
             (b, a)
         }
     };
-    let start = before
+    let mut start = before
         .last()
         .copied()
         .unwrap_or(anchor_epoch)
         .min(anchor_epoch);
-    let end = after
+    let mut end = after
         .last()
         .copied()
         .unwrap_or(anchor_epoch)
         .max(anchor_epoch);
-    // Summaries and prompts at the window's edges belong to it too: widen
-    // by the depth in those kinds when no observation bounds a side.
+    // A side with fewer observations than the depth is open: the nearest
+    // summaries and prompts beyond the last observation belong to the
+    // timeline too. (claude-mem bounds the window by observations only, so
+    // a session's first prompt and its summary can fall outside it.)
+    let inclusive = usize::from(matches!(anchor, Anchor::Observation(_)));
+    let open_before = before.len() < depth_before + inclusive;
+    let open_after = after.len() < depth_after + 1;
+    for summaries in [true, false] {
+        let mut sp: Vec<String> = Vec::new();
+        let (table, cond) = if summaries {
+            ("summaries t", scope.sql("t", true, &mut sp))
+        } else {
+            (
+                "user_prompts t JOIN sessions s ON s.id = t.session_id",
+                scope.sql("s", false, &mut sp),
+            )
+        };
+        let mut p = vec![Value::Integer(anchor_epoch)];
+        p.extend(sp.into_iter().map(Value::Text));
+        if open_before && depth_before > 0 {
+            let e = epochs(
+                db,
+                &format!(
+                    "SELECT t.created_at_epoch FROM {table} WHERE t.created_at_epoch < ? AND {cond}
+                     ORDER BY t.created_at_epoch DESC LIMIT {depth_before}"
+                ),
+                &p,
+            )?;
+            if let Some(x) = e.last() {
+                start = start.min(*x);
+            }
+        }
+        if open_after && depth_after > 0 {
+            let e = epochs(
+                db,
+                &format!(
+                    "SELECT t.created_at_epoch FROM {table} WHERE t.created_at_epoch > ? AND {cond}
+                     ORDER BY t.created_at_epoch ASC LIMIT {depth_after}"
+                ),
+                &p,
+            )?;
+            if let Some(x) = e.last() {
+                end = end.max(*x);
+            }
+        }
+    }
     let mut filters = Filters::new(scope.clone());
     filters.date_start = Some(start);
     filters.date_end = Some(end);

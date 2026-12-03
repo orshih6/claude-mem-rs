@@ -1,0 +1,20 @@
+[package]
+name = "cmr-mcp"
+description = "The cmr MCP server (stdio JSON-RPC): search, timeline, get_observations and the other memory tools, in claude-mem's formats."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cmr-core.workspace = true
+cmr-storage.workspace = true
+cmr-search.workspace = true
+cmr-hooks.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

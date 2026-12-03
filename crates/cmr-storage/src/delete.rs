@@ -192,6 +192,12 @@ impl Db<'_> {
                 .execute(&format!("INSERT INTO {t} ({t}) VALUES ('optimize')"), [])?;
         }
         self.conn.execute_batch("VACUUM;")?;
+        // Old page images can sit in the WAL until a checkpoint.
+        let _: (i64, i64, i64) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
         Ok(())
     }
 }

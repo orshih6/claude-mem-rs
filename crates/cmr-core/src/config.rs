@@ -266,9 +266,13 @@ impl Default for ContextConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchConfig {
+    /// "auto" (the model when fetched), "onnx", "fake" (tests), "off".
     pub embedder: String,
     pub model: String,
+    /// Vector hits older than this are left out unless a date filter is set.
     pub recency_days: u32,
+    /// Vector hits below this cosine similarity are left out.
+    pub min_similarity: f32,
 }
 
 impl Default for SearchConfig {
@@ -277,6 +281,7 @@ impl Default for SearchConfig {
             embedder: "auto".into(),
             model: "all-MiniLM-L6-v2".into(),
             recency_days: 90,
+            min_similarity: 0.25,
         }
     }
 }

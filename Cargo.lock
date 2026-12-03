@@ -335,13 +335,17 @@ dependencies = [
  "clap",
  "cmr-core",
  "cmr-hooks",
+ "cmr-mcp",
  "cmr-providers",
+ "cmr-search",
  "cmr-storage",
  "cmr-worker",
  "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -366,6 +370,18 @@ dependencies = [
  "cmr-core",
  "cmr-storage",
  "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "cmr-mcp"
+version = "0.1.0"
+dependencies = [
+ "cmr-core",
+ "cmr-hooks",
+ "cmr-search",
+ "cmr-storage",
  "serde_json",
  "tempfile",
 ]
@@ -426,6 +442,7 @@ dependencies = [
  "cmr-core",
  "cmr-hooks",
  "cmr-providers",
+ "cmr-search",
  "cmr-storage",
  "serde",
  "serde_json",

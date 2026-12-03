@@ -9,7 +9,7 @@
 //!   (`src/servers/mcp-text-format.ts`, `src/shared/progressive-search.ts`).
 //! - `get_tool_uses`: the `tool-uses` case of `formatMcpPayload`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{Local, TimeZone, Utc};
 use cmr_core::context::{fmt_datetime, fmt_day};
@@ -71,16 +71,35 @@ pub fn relative_path(file: &str, cwd: &Path, home: Option<&Path>) -> String {
     if !p.is_absolute() {
         return file.to_string();
     }
-    if let Ok(rel) = p.strip_prefix(cwd) {
-        if !rel.as_os_str().is_empty() {
-            return rel.to_string_lossy().replace('\\', "/");
+    // Compare as given and canonical (macOS: /var is /private/var), so a
+    // path stored through a symlink still reads as relative.
+    let canon = |x: &Path| std::fs::canonicalize(x).ok();
+    let files: Vec<PathBuf> = [Some(p.to_path_buf()), canon(p)]
+        .into_iter()
+        .flatten()
+        .collect();
+    let strip = |base: &Path| -> Option<String> {
+        let bases: Vec<PathBuf> = [Some(base.to_path_buf()), canon(base)]
+            .into_iter()
+            .flatten()
+            .collect();
+        for f in &files {
+            for b in &bases {
+                if let Ok(rel) = f.strip_prefix(b) {
+                    if !rel.as_os_str().is_empty() {
+                        return Some(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
         }
+        None
+    };
+    if let Some(rel) = strip(cwd) {
+        return rel;
     }
     if let Some(h) = home {
-        if let Ok(rel) = p.strip_prefix(h) {
-            if !rel.as_os_str().is_empty() {
-                return format!("~/{}", rel.to_string_lossy().replace('\\', "/"));
-            }
+        if let Some(rel) = strip(h) {
+            return format!("~/{rel}");
         }
     }
     file.to_string()
