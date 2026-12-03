@@ -343,7 +343,11 @@ fn purge_data(data: &DataDir) -> Result<(), String> {
         ));
     }
     if cmr_core::runtime::worker_is_running(data) {
-        if let (Some(info), Ok(token)) = (cmr_core::runtime::WorkerInfo::read(data), data.token()) {
+        let cfg = cmr_core::Config::load(data)
+            .map(|(c, _)| c)
+            .unwrap_or_default();
+        let token = cmr_core::runtime::local_token(data, &cfg);
+        if let (Some(info), Ok(token)) = (cmr_core::runtime::WorkerInfo::read(data), token) {
             let _ = cmr_core::runtime::http_request(
                 &info.connect_host(),
                 info.port,

@@ -1,0 +1,47 @@
+# A self-hosted cmr worker. Put a token in .env next to this file first:
+#
+#   echo "CMR_TOKEN=$(openssl rand -hex 32)" > .env
+#   docker compose up -d
+#
+# Then point the hooks on each laptop at it (README, "Self-hosting").
+# Expose the port only on a private network (WireGuard, Tailscale, a LAN
+# you trust) or reach it through an SSH tunnel: the API is plain HTTP.
+
+services:
+  cmr:
+    build: .
+    image: cmr:local
+    restart: unless-stopped
+    environment:
+      CMR_TOKEN: ${CMR_TOKEN:?set CMR_TOKEN in .env (16+ characters)}
+    ports:
+      - "37777:37777"
+    volumes:
+      - cmr-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional: a local model for summaries. Uncomment, then put this in
+  # /data/config.toml (docker compose exec cannot edit it: the image has no
+  # shell; copy it in with `docker cp`):
+  #
+  #   [provider]
+  #   chain = ["ollama", "none"]
+  #   [provider.ollama]
+  #   kind = "openai-compatible"
+  #   base_url = "http://ollama:11434/v1"
+  #   model = "qwen2.5-coder:7b"
+  #
+  # ollama:
+  #   image: ollama/ollama
+  #   restart: unless-stopped
+  #   volumes:
+  #     - ollama:/root/.ollama
+
+volumes:
+  cmr-data:
+  # ollama:

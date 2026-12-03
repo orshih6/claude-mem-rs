@@ -197,3 +197,71 @@ fn excluded_projects_never_leave_the_laptop_and_errors_never_block() {
     let log = std::fs::read_to_string(none.data.join("logs/hooks.log")).unwrap();
     assert!(log.contains("CMR_SERVER_TOKEN"), "{log}");
 }
+
+/// The Docker image's set-up, from env variables only (Dockerfile `ENV`):
+/// all interfaces, the token from CMR_TOKEN, no idle exit.
+#[test]
+fn docker_style_worker_uses_the_operator_token() {
+    let mut env = Env::new("[provider]\nchain = [\"none\"]\n");
+    for (k, v) in [
+        ("CMR_WORKER_BIND", "0.0.0.0"),
+        ("CMR_WORKER_PORT", "0"),
+        ("CMR_WORKER_IDLE_EXIT_SECS", "0"),
+        ("CMR_WORKER_AUTOSTART", "false"),
+        ("CMR_WORKER_TOKEN_ENV", "CMR_TOKEN"),
+    ] {
+        env.extra_env.push((k.into(), v.into()));
+    }
+    // Without the token it refuses to start.
+    let out = env.run(&["worker", "run"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("token"),
+        "{out:?}"
+    );
+
+    let token = "docker-token-0123456789abcdef";
+    env.extra_env.push(("CMR_TOKEN".into(), token.into()));
+    let out = env.run(&["worker", "start"]);
+    assert!(out.status.success(), "{out:?}");
+    env.wait_for(10, "worker.json", || env.worker_port().is_some());
+    let port = env.worker_port().unwrap();
+    let out = env.run(&["worker", "health"]);
+    assert!(out.status.success(), "{out:?}");
+    // The CLI in the same environment uses the operator's token.
+    let status = String::from_utf8(env.run(&["worker", "status"]).stdout).unwrap();
+    assert!(status.contains("worker: running"), "{status}");
+    // No token file is made or used on a non-loopback bind.
+    assert!(!env.data.join("token").exists());
+    let (code, _, _) = http(
+        port,
+        "GET",
+        "/api/v1/status",
+        &[("Authorization", "Bearer some-other-token-0123456789")],
+        None,
+    );
+    assert_eq!(code, 401);
+    let (code, _, _) = http(
+        port,
+        "GET",
+        "/api/v1/status",
+        &[("Authorization", &format!("Bearer {token}"))],
+        None,
+    );
+    assert_eq!(code, 200);
+    // Reached under another name (a server's LAN address), the viewer works:
+    // the Host check applies to loopback binds only.
+    let (code, _, _) = http(
+        port,
+        "GET",
+        "/api/health",
+        &[
+            ("Host", "mem.lan:37777"),
+            ("Origin", "http://mem.lan:37777"),
+        ],
+        None,
+    );
+    assert_eq!(code, 200);
+    let out = env.run(&["worker", "stop"]);
+    assert!(out.status.success(), "{out:?}");
+}

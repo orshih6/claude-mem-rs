@@ -248,6 +248,9 @@ enum WorkerCmd {
     Status,
     /// Stop the running worker, then start a new one.
     Restart,
+    /// Exit 0 when the worker answers /api/health, 1 when not (for
+    /// container health checks).
+    Health,
     /// Print the end of the worker log.
     Logs {
         #[arg(long, short = 'n', default_value_t = 50)]
@@ -477,7 +480,8 @@ fn worker_call(
     timeout: Duration,
 ) -> Result<(u16, String), String> {
     let info = WorkerInfo::read(data).ok_or("no worker.json")?;
-    let token = data.token().map_err(|e| e.to_string())?;
+    let cfg = load(data)?;
+    let token = cmr_core::runtime::local_token(data, &cfg).map_err(|e| e.to_string())?;
     http_request(
         &info.connect_host(),
         info.port,
@@ -497,6 +501,26 @@ fn worker(data: DataDir, cmd: WorkerCmd) -> Result<(), String> {
             worker(data, WorkerCmd::Start)
         }
         WorkerCmd::Logs { lines, follow } => commands::worker_logs(data, lines, follow),
+        WorkerCmd::Health => {
+            let info =
+                WorkerInfo::read(&data).ok_or("no worker.json: the worker is not running")?;
+            match http_request(
+                &info.connect_host(),
+                info.port,
+                "GET",
+                "/api/health",
+                None,
+                None,
+                Duration::from_secs(3),
+            ) {
+                Ok((200, _)) => {
+                    println!("ok");
+                    Ok(())
+                }
+                Ok((c, _)) => Err(format!("HTTP {c}")),
+                Err(e) => Err(e.to_string()),
+            }
+        }
         WorkerCmd::Run => {
             let cfg = load(&data)?;
             match cmr_worker::run(data, cfg) {

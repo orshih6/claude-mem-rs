@@ -807,7 +807,7 @@ pub fn viewer(data: DataDir, no_open: bool) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     let info = info.ok_or("the worker did not start; see `cmr worker logs`")?;
-    let token = data.token().map_err(err)?;
+    let token = cmr_core::runtime::local_token(&data, &cfg).map_err(err)?;
     let host = match info.connect_host().as_str() {
         "::1" => "[::1]".to_string(),
         h => h.to_string(),

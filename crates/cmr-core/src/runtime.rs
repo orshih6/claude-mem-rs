@@ -204,6 +204,20 @@ impl RemoteWorker {
     }
 }
 
+/// The token a local client uses to call this data directory's worker:
+/// the operator's token from `worker.token_env` when one is set (a worker
+/// on a non-loopback address, such as the Docker image), else the token
+/// file.
+pub fn local_token(data: &DataDir, cfg: &crate::Config) -> std::io::Result<String> {
+    let env = cfg.worker.token_env.trim();
+    if !env.is_empty() && cfg.worker.url.trim().is_empty() {
+        if let Some(t) = std::env::var(env).ok().filter(|t| t.trim().len() >= 16) {
+            return Ok(t.trim().to_string());
+        }
+    }
+    data.token()
+}
+
 /// Tells a running worker to look at the queue now. Best effort, 200 ms.
 pub fn nudge_worker(data: &DataDir) -> bool {
     let Some(info) = WorkerInfo::read(data) else {
