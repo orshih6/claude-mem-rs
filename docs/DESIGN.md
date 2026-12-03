@@ -82,9 +82,11 @@ which runs `plugin/scripts/hook-service.cjs` under Bun
 Shared rules (`src/cli/hook-command.ts:109-211`, `src/shared/hook-constants.ts`):
 
 - A hook never exits with code 2 and never blocks Claude Code. Every failure
-  prints the no-op envelope `{"continue":true,"suppressOutput":true}` and
-  exits 0. For SessionStart the envelope also carries
-  `hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: ""}`.
+  builds the no-op result `{continue: true, suppressOutput: true}`; the
+  Claude Code adapter (`formatOutput`) prints only `hookSpecificOutput` and
+  `systemMessage`, so what reaches stdout is `{}`, and for SessionStart
+  `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":""}}`.
+  Exit code 0.
 - Env switches skip hooks before stdin is read:
   `CLAUDE_MEM_DISABLE_TOOL_HOOKS`, `CLAUDE_MEM_DISABLE_OBSERVATION`,
   `CLAUDE_MEM_DISABLE_FILE_CONTEXT`, `CLAUDE_MEM_DISABLE_SUMMARY`.
@@ -315,7 +317,8 @@ in `~/.claude-mem/settings.json` (all defaults written on first run, mode
 
 **Change**: one TOML file, `<data>/config.toml`, with only the settings that
 exist in the rewrite, each documented, and only non-default values written.
-Env overrides use `CMR_<SECTION>_<KEY>`. `cmr config show`
+Env overrides use `CMR_<SECTION>_<KEY>` (values read as TOML, or as a
+comma-separated list for list keys). `cmr config show`
 prints the effective config and where each value came from. Settings kept
 (with claude-mem's name in brackets) are listed in 4.3.
 
@@ -488,10 +491,11 @@ mode = "code"                       # CLAUDE_MEM_MODE
 
 [privacy]
 redact = true                       # CLAUDE_MEM_REDACT_ENABLED (default changed: on)
-custom_patterns = []                # CLAUDE_MEM_REDACT_CUSTOM_PATTERNS: [{name, regex}]
+disabled_patterns = []              # CLAUDE_MEM_REDACT_DISABLED_BUILTINS
+custom_patterns = []                # CLAUDE_MEM_REDACT_CUSTOM_PATTERNS: [{name, regex}] (Rust regex syntax)
 
 [provider]
-chain = ["none"]                    # tried in order, e.g. ["ollama", "none"]
+chain = ["claude", "none"]          # tried in order (owner decision 8.2)
 timeout_secs = 180                  # CLAUDE_MEM_LLM_TIMEOUT_MS
 on_quota = "pause"                  # or "discard"
 pause_minutes = 30
@@ -511,6 +515,8 @@ model = "haiku"
 max_attempts = 3
 max_age_hours = 24
 concurrency = 2                     # CLAUDE_MEM_MAX_CONCURRENT_AGENTS
+max_pending = 5000                  # hooks drop new events past this
+lease_secs = 300
 
 [context]
 observations = 50                   # CLAUDE_MEM_CONTEXT_OBSERVATIONS
@@ -520,7 +526,8 @@ sessions = 10                       # CLAUDE_MEM_CONTEXT_SESSION_COUNT
 show_last_summary = true            # CLAUDE_MEM_CONTEXT_SHOW_LAST_SUMMARY
 max_chars = 10000                   # claude-mem CONTEXT_OUTPUT_LIMIT
 file_context = true                 # PreToolUse file timeline
-semantic_inject = false             # CLAUDE_MEM_SEMANTIC_INJECT
+semantic_inject = false             # CLAUDE_MEM_SEMANTIC_INJECT (step 3)
+banner = true                       # one-line systemMessage at session start
 
 [search]
 embedder = "auto"                   # "auto" (use the model if fetched), "off"
@@ -530,8 +537,10 @@ recency_days = 90                   # CLAUDE_MEM_SEARCH_RECENCY_DAYS
 [worker]
 bind = "127.0.0.1"                  # CLAUDE_MEM_WORKER_HOST
 port = 0                            # 0 = any free port
-idle_exit_minutes = 10              # CLAUDE_MEM_IDLE_EXIT_SEC (default changed)
-url = ""                            # set to use a remote worker (Docker server)
+idle_exit_secs = 600                # CLAUDE_MEM_IDLE_EXIT_SEC (default changed); 0 = never
+autostart = true                    # a hook starts the worker when it queued work
+url = ""                            # set to use a remote worker (Docker server, step 4)
+token_env = ""                      # env variable with the token; required for a non-loopback bind
 ```
 
 ### 4.4 Provider traits
@@ -687,6 +696,143 @@ install claude-code [--print] write or print the Claude Code plugin files
 doctor                        check data dir, database, worker, provider reachability
 ```
 
+### 4.8 Step 2 as built
+
+Step 2 follows 4.1 to 4.7. Where it departs, or settles a detail the plan
+left open, it is listed here with the reason.
+
+Crates: `cmr-core`, `cmr-providers`, `cmr-hooks`, `cmr-worker` and the
+binary crate `cmr` (owner decision 8.1). The worker crate depends on the
+hooks crate, so `POST /api/v1/events` runs exactly the hook handler.
+
+Hooks:
+
+- Event names: Claude Code's (`SessionStart`, `UserPromptSubmit`,
+  `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SubagentStop`,
+  `SessionEnd`) and claude-mem's handler names (`context`, `session-init`,
+  `file-context`, `observation`, `summarize`, `subagent-stop`,
+  `session-end`) are both accepted.
+- Output: the same JSON as claude-mem's Claude Code adapter (3.1). Stdin
+  that is not a JSON object, an unknown event or agent, a disabled hook, a
+  config error or a panic all give the no-op output and exit 0. A watchdog
+  prints the no-op output and exits after 10 s, so a locked database can
+  never hold Claude Code.
+- Env switches: `CMR_DISABLE_HOOKS`, `CMR_DISABLE_OBSERVATION`,
+  `CMR_DISABLE_FILE_CONTEXT`, `CMR_DISABLE_SUMMARY`, and `CMR_INTERNAL`
+  (set for our own `claude -p` runs).
+- SessionStart: `source = resume` gets no context, like claude-mem. The
+  banner is one line (`cmr: N memories for <project> loaded`).
+- PostToolUse stores tool input and output after tag stripping, redaction
+  and image stripping. **Change**: images are stripped before storage, not
+  only in the prompt (they are useless to every later step and large), and
+  a field over 32,000 characters of JSON is stored cut (head and tail,
+  claude-mem's elision marker). Prompts still cut at 16,000.
+- The queue bound: a hook drops a new event when `queue.max_pending`
+  (5,000) items are open, and logs it. Nothing already queued is dropped.
+- Stop takes `last_assistant_message`, else the last assistant text in the
+  transcript (last 4 MB read). Subagent Stops are ignored, as in claude-mem.
+- SessionEnd marks the session completed and queues a final summary only
+  when the session has work and no summary or queued summary yet.
+- SubagentStop stores a marker in `kv` (last subagent of the session).
+- PreToolUse: claude-mem's ranking and limits; the `smart_outline` hint is
+  left out (that tool is dropped, 3.9). Dedup per session and file in `kv`.
+- Remote mode (`worker.url`): not wired into the hooks yet; it belongs with
+  the Docker server in step 4. The worker's `POST /api/v1/events` and
+  `GET /api/context/inject` routes it will use exist and are tested.
+- Hooks write to `logs/hooks.log`; nothing goes to stderr, which Claude Code
+  would show.
+
+Project naming: `.git` and the marker files are found by walking up the
+directory tree on disk instead of running `git rev-parse` (a hook stays a
+few milliseconds). Linked worktrees get claude-mem's `<parent>/<worktree>`
+key and also read the parent's memory; submodules get
+`<superproject>/<path>`. Git-remote naming and named environments are not
+built; they can come later as options.
+
+Privacy:
+
+- Rust's `regex` has no look-around. Each claude-mem pattern that uses a
+  look-behind matches its key or prefix too and replaces only the secret
+  part, so the marker and the result are the same. Trailing `(?!\w)` checks
+  are done after the match.
+- The generic patterns are on by default (claude-mem: opt-in). To keep
+  false positives low they only match config-shaped text: `*_TOKEN`,
+  `*_SECRET`, `*_PASSWORD`, `*_API_KEY` and similar keys in `KEY=value`,
+  `KEY: value` and JSON forms; bare `token`, `secret`, `api_key` only as a
+  quoted JSON key or an env-style assignment with no spaces; CLI flags like
+  `--api-key`; `Authorization: Bearer` and `Basic`. The value needs 8
+  characters and a letter. Code such as `let token = get_token();` is left
+  alone (tested).
+- In JSON payloads a string value whose key names a secret
+  (`{"DB_PASSWORD": "..."}`) is replaced whole.
+
+Prompts: claude-mem's text and skeleton, per item. The user message also
+carries an `<already_recorded>` list of the session's last 20 observation
+titles, so a stateless call can still skip what the session already
+recorded (claude-mem relies on the conversation for this). Summaries also
+get the session's observation titles (3.5).
+
+Providers and the chain:
+
+- Default chain `["claude", "none"]` (8.2). A `claude-cli` provider whose
+  command is not on `PATH` is left out with a note shown by
+  `cmr worker status` and `cmr doctor`. If nothing usable is left, the
+  chain is `none`.
+- `claude -p` runs with `--output-format json --model <m> --max-turns 1
+  --strict-mcp-config`, the prompt on stdin, in a temporary directory, with
+  `CMR_INTERNAL=1`; `extra_args` adds flags. A reply with `is_error` or a
+  failed exit is classified as quota, auth or other from its text.
+- Order of handling for one item: each provider in turn; a paused provider
+  is skipped. Bad output is retried once with the schema restated (in the
+  model wrapper). Unavailable, timeout, bad output and other errors move to
+  the next provider. Quota and auth pause the provider for
+  `pause_minutes`, a 429 for `Retry-After` (default 60 s); then the next
+  provider is tried. If no provider finished and one is paused, the item is
+  released until the pause ends (no attempt counted). Otherwise the item
+  fails with backoff and counts an attempt. `on_quota = "discard"` marks it
+  failed at once.
+- An item older than `max_age_hours` is marked failed (`expired`) when it
+  is claimed, not only at start-up, so a long-running worker cannot replay
+  old work either.
+- The `none` provider does not infer `bugfix` from a later success (4.4):
+  a failed call is titled `... (failed)` with the concept
+  `problem-solution`. Bash calls are `discovery`. Concepts are chosen from
+  the mode so the observations pass the context filter.
+- Identical observations (same session, title and narrative) are stored
+  once and counted (`occurrence_count`), as in claude-mem.
+
+Worker:
+
+- Lock: `std::fs::File::try_lock` (Rust 1.89), no `unsafe`, no extra crate.
+- Runners: `queue.concurrency` tasks. The lease is renewed every third of
+  `lease_secs` while a provider works. On shutdown an item in progress is
+  released and its provider future is dropped, which kills a `claude -p`
+  child (`kill_on_drop`).
+- Idle exit: `idle_exit_secs` (seconds, so tests can use 1; the design said
+  minutes) with no open queue items and no nudges, events or context
+  requests. Status and health calls do not keep the worker alive.
+- HTTP routes: `GET /api/health` (no token), `GET /api/version`,
+  `POST /api/admin/shutdown`, `POST /api/v1/nudge`, `GET /api/v1/status`,
+  `POST /api/v1/events` (`{"event": ..., "payload": <hook JSON>}`, returns
+  the hook output), `GET /api/context/inject?cwd=...` (text). A request
+  with an `Origin` other than the worker's own loopback address gets 403.
+- A non-loopback bind needs `worker.token_env` naming an env variable with
+  a token of 16 or more characters; the token file is not used then.
+- Logs go to `logs/worker.log` (the hook that starts the worker redirects
+  its output there).
+
+CLI built in step 2: `hook`, `worker run|start|stop|status`, `context`,
+`queue stats|list|retry|clear`, `config show|path|init`, `doctor`.
+
+Parity with claude-mem: rust-anything was not used in step 2. Recording the
+original's hooks runs its real code, which has telemetry on by default and
+starts its own worker; doing that safely needs rust-anything's sandbox,
+which is not installed here, and the envelopes are three constants that
+can be read from the source. The parity checks are hand-written golden
+tests instead (`crates/cmr/tests/hooks.rs`), and the timeline format is
+checked against claude-mem's renderer code in `cmr-core` tests. Search
+parity in step 3 is where recordings add the most.
+
 ## 5. Improvements over claude-mem
 
 Each one is a stated change in behaviour.
@@ -726,6 +872,13 @@ of every step.
   attempts, lease loss, and recovery after a simulated crash and after a real
   `abort()` of a child process; the import map against the v77 fixture; the
   content hash against values computed with claude-mem's formula.
+- Step 2 (done): core, providers (stub HTTP server and stub `claude`
+  script), hooks and worker, and end-to-end tests that run the real `cmr`
+  binary with a temporary HOME and data directory, a PATH without `claude`
+  and an explicit provider chain (`crates/cmr/tests/`): the scripted
+  session with `none` and with a stub model, a worker killed with SIGKILL
+  mid-queue, token and origin rules, single instance, pause on quota, idle
+  exit, envelopes. Hook payloads are in `crates/cmr/tests/fixtures/session/`.
 - Core: tag stripping and redaction with claude-mem's own test inputs
   (`tests/utils/redaction.test.ts`, `tests/utils/tag-stripping-quadratic.test.ts`);
   the XML parser with the cases from claude-mem's parser tests (`tests/sdk/parser*.test.ts`); config loading.
