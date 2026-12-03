@@ -1207,6 +1207,23 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
   database reached ours. A prompt that was entirely `<private>` becomes a
   private turn with no text. The import prints how many values were
   changed. Identifiers are untouched, so a second run still matches.
+- **Change (step 5)**: a re-import repairs what the earlier build did to
+  identifiers. A store it imported with a custom pattern that matched a
+  platform or project holds `<redacted type='...'/>` there. Looked up by
+  (platform, content session id) such a session was not found, so the
+  import inserted it again and failed on the unique memory session id; with
+  only the project redacted the run succeeded but the records stayed under
+  the redacted project. Now a session not found by its natural key is also
+  looked up by its memory session id (a key, never redacted), or by its
+  content session id when its stored platform holds a redaction marker.
+  For every row the import finds already present (sessions, placeholder
+  sessions, observations, summaries, tool events), an identifier column
+  whose stored value holds a redaction marker is set to the source's value
+  (`repair_identifiers`), unless the source value holds a marker itself.
+  Nothing is duplicated. The import prints how many rows it repaired. A
+  value without a marker is never changed, so a store without such rows
+  behaves as before, and a session cmr captured itself keeps its own
+  project and platform.
 - Unmapped columns go to `extra` as JSON with `"source": "claude-mem"` and
   the source row's id as `claude_mem_id`. `observation_files` is rebuilt
   from the file lists; FTS follows through the triggers and is checked

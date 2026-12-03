@@ -234,7 +234,10 @@ database file. The import:
 - removes `<private>` blocks and redacts secrets in the content it copies
   (prompts, tool input and output, observations, summaries), as the hooks
   do, and says how many values it changed; identifiers such as the
-  project, platform, status and type are kept as they are;
+  project, platform, status and type are kept as they are (a store
+  imported by an earlier build that redacted them is repaired: those
+  values are restored from the source, and the import says how many rows
+  it repaired);
 - is one transaction, and safe to run twice: rows already present are
   recognized and skipped;
 - prints `cmr config set` commands for the claude-mem settings that have a
