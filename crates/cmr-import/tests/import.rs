@@ -601,3 +601,62 @@ fn identifiers_are_never_redacted_only_content() {
     let again = import(&mut store, &src, &opts).unwrap();
     assert_eq!(again.imported_total(), 0, "{again:?}");
 }
+
+/// A prompt cmr captured itself (no source key) absorbs at most one
+/// claude-mem prompt. With "continue" captured once at turn 4 and two
+/// "continue" prompts at turn 4 in claude-mem, the first is matched and
+/// the second is imported; a further run adds nothing.
+#[test]
+fn a_captured_prompt_absorbs_only_one_source_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    {
+        let c = Connection::open(src.join("claude-mem.db")).unwrap();
+        for (epoch, native) in [
+            (1796033500000_i64, "native-c1"),
+            (1796033560000, "native-c2"),
+        ] {
+            c.execute(
+                "INSERT INTO user_prompts (session_db_id, content_session_id, prompt_number, prompt_text,
+                    created_at, created_at_epoch, native_prompt_id)
+                 VALUES (1, 'cc-session-a', 4, 'continue', '2026-11-30T10:11:40.000Z', ?1, ?2)",
+                rusqlite::params![epoch, native],
+            )
+            .unwrap();
+        }
+    }
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+    import(&mut store, &src, &Options::default()).unwrap();
+    // As if cmr's hooks had captured "continue" at turn 4 themselves, once.
+    store
+        .connection()
+        .execute_batch(
+            "DELETE FROM user_prompts WHERE prompt_number = 4 AND prompt_text = 'continue';
+             INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text,
+                 is_private, created_at_epoch)
+             SELECT id, content_session_id, 4, 'continue', 0, 1796033500000
+               FROM sessions WHERE content_session_id = 'cc-session-a';",
+        )
+        .unwrap();
+    let continues =
+        "SELECT COUNT(*) FROM user_prompts WHERE prompt_number = 4 AND prompt_text = 'continue'";
+    assert_eq!(count(&store, continues), 1);
+
+    let r = import(&mut store, &src, &Options::default()).unwrap();
+    assert_eq!(r.tables["user_prompts"].imported, 1, "{r:?}");
+    assert_eq!(r.tables["user_prompts"].existing, 4, "{r:?}");
+    assert_eq!(count(&store, continues), 2);
+    // The captured row keeps its place in the one-per-turn rule.
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM user_prompts WHERE prompt_number = 4 AND source_key IS NULL"
+        ),
+        1
+    );
+
+    let again = import(&mut store, &src, &Options::default()).unwrap();
+    assert_eq!(again.imported_total(), 0, "{again:?}");
+    assert_eq!(again.tables["user_prompts"].existing, 5);
+    assert_eq!(count(&store, continues), 2);
+}

@@ -1173,6 +1173,17 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
   are kept. The turn-and-text fallback never matches a row that has a
   different source key: two claude-mem prompts with the same turn and
   the same text ("continue" twice) are two rows.
+- **Change (step 5)**: a row with no source key absorbs at most one
+  source row. The first claude-mem prompt that matches it by turn and
+  text is recorded in the row's `extra` as `claude_mem_source_key`; later
+  runs match that source row by this key, and no other source row matches
+  the row by text again. Before, every claude-mem prompt with that turn
+  and text matched the same row, so with "continue" captured once by cmr
+  and twice in claude-mem the second claude-mem prompt was dropped as
+  "already here". The key goes in `extra`, not in `source_key`, so the
+  row stays under the one-prompt-per-turn rule that cmr's own capture
+  (`insert_prompt`, an upsert on (session, turn) for rows without a
+  source key) relies on.
 - A session cmr already captured (same Claude Code session id) is joined:
   claude-mem's rows go under cmr's memory session id. A claude-mem session
   with no memory session id gets `cm-<platform>-<content id>`. An

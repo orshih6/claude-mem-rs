@@ -16,8 +16,8 @@
 //! - **Safe to run twice.** Each row is matched on its natural key before it
 //!   is inserted: sessions on (platform, content session id), observations
 //!   on (session, content hash), summaries on (session, time, turn), prompts
-//!   on their source row (or, for a row with no source key, the same turn
-//!   and text), tool events on (session, tool_use_id), legacy rows
+//!   on their source row (or, for a row with no source key that has not
+//!   absorbed a source row yet, the same turn and text), tool events on (session, tool_use_id), legacy rows
 //!   on (table, primary key). A second run adds nothing.
 //! - **Cleaned like hooked text.** Every content text value is run through
 //!   the same privacy-tag stripping and secret redaction the hooks apply
@@ -46,6 +46,11 @@ pub const DB_FILENAME: &str = "claude-mem.db";
 /// Platform used for a placeholder session (an observation whose session
 /// row is missing in the source).
 const ORPHAN_PLATFORM: &str = "claude-mem-import";
+
+/// Key in a stored prompt's `extra` naming the claude-mem row that a prompt
+/// without a source key (cmr's own capture) absorbed on import. Each such
+/// row absorbs at most one source row.
+const ABSORBED_KEY: &str = "claude_mem_source_key";
 
 #[derive(Debug)]
 pub enum ImportError {
@@ -886,21 +891,39 @@ fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
         },
         text(row, "id").unwrap_or_default()
     );
-    // Already here: this source row (an earlier import), or, for a row
-    // with no source key (cmr's own capture of that session, or an import
-    // made before source keys existed), the same turn with the same text.
-    // A row with a different source key is another claude-mem prompt, even
-    // with the same turn and text ("continue" twice), so it never matches.
+    // Already here: this source row (an earlier import, or a row without a
+    // source key that absorbed it before), or, for a row with no source key
+    // (cmr's own capture of that session, or an import made before source
+    // keys existed) that has absorbed no source row yet, the same turn with
+    // the same text. A row with a different source key is another
+    // claude-mem prompt, even with the same turn and text ("continue"
+    // twice), so it never matches.
+    let absorbed =
+        format!("CASE WHEN json_valid(extra) THEN json_extract(extra, '$.{ABSORBED_KEY}') END");
     let existing: Option<i64> = conn
         .query_row(
-            "SELECT id FROM user_prompts WHERE session_id = ?1
-               AND (source_key = ?2
-                    OR (source_key IS NULL AND prompt_number = ?3
-                        AND prompt_text IS ?4 AND is_private = ?5))
-             LIMIT 1",
+            &format!(
+                "SELECT id FROM user_prompts WHERE session_id = ?1
+                   AND (source_key = ?2 OR (source_key IS NULL AND {absorbed} = ?2))
+                 LIMIT 1"
+            ),
+            params![session, source_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(Outcome::Existing);
+    }
+    let fallback: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT id FROM user_prompts WHERE session_id = ?1
+                   AND source_key IS NULL AND {absorbed} IS NULL
+                   AND prompt_number = ?2 AND prompt_text IS ?3 AND is_private = ?4
+                 ORDER BY id LIMIT 1"
+            ),
             params![
                 session,
-                source_key,
                 number,
                 prompt_text,
                 (private || prompt_text.is_none()) as i64
@@ -908,7 +931,22 @@ fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
             |r| r.get(0),
         )
         .optional()?;
-    if existing.is_some() {
+    if let Some(id) = fallback {
+        // The row absorbs this source row and no other. Its source_key stays
+        // NULL, so it keeps its place in the one-per-turn rule that cmr's
+        // own capture relies on (`insert_prompt` upserts on it); the
+        // absorbed key is kept in `extra` instead.
+        conn.execute(
+            &format!(
+                "UPDATE user_prompts SET extra = CASE
+                    WHEN json_valid(extra) AND json_type(extra) = 'object'
+                        THEN json_set(extra, '$.{ABSORBED_KEY}', ?2)
+                    WHEN extra IS NULL THEN json_object('{ABSORBED_KEY}', ?2)
+                    ELSE json_object('{ABSORBED_KEY}', ?2, 'extra', extra) END
+                 WHERE id = ?1"
+            ),
+            params![id, source_key],
+        )?;
         return Ok(Outcome::Existing);
     }
     // claude-mem allows several prompts per turn number, so imported rows
