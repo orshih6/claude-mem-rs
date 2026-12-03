@@ -127,6 +127,7 @@ pub fn verify(data: &DataDir, spec: &ModelSpec) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "fetch")]
 fn licence_note(spec: &ModelSpec) -> String {
     format!(
         "Model: {name}\nSource: https://huggingface.co/{repo} (revision {rev})\nLicence: {lic}\n\n\
