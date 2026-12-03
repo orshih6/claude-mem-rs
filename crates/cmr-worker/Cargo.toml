@@ -12,11 +12,14 @@ cmr-storage.workspace = true
 cmr-providers.workspace = true
 cmr-hooks.workspace = true
 cmr-search.workspace = true
+cmr-mcp.workspace = true
+cmr-viewer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 axum.workspace = true
 async-trait.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

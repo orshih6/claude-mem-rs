@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>cmr memory</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <h1>cmr <span class="sub">memory</span></h1>
+  <label class="project">Project
+    <select id="project" aria-describedby="project-help"></select>
+  </label>
+  <span id="project-help" class="visually-hidden">Filters every page to one project.</span>
+  <span id="live" class="live" role="status" aria-live="polite">connecting</span>
+  <button id="theme" type="button" aria-pressed="false" title="Switch light and dark (t)">Theme</button>
+</header>
+<nav aria-label="Pages">
+  <div role="tablist" id="tabs" aria-orientation="horizontal">
+    <button role="tab" id="tab-feed" aria-controls="main" data-page="feed" aria-selected="true">Feed <kbd>1</kbd></button>
+    <button role="tab" id="tab-sessions" aria-controls="main" data-page="sessions" tabindex="-1">Sessions <kbd>2</kbd></button>
+    <button role="tab" id="tab-search" aria-controls="main" data-page="search" tabindex="-1">Search <kbd>3</kbd></button>
+    <button role="tab" id="tab-context" aria-controls="main" data-page="context" tabindex="-1">Context <kbd>4</kbd></button>
+    <button role="tab" id="tab-health" aria-controls="main" data-page="health" tabindex="-1">Queue &amp; providers <kbd>5</kbd></button>
+    <button role="tab" id="tab-settings" aria-controls="main" data-page="settings" tabindex="-1">Settings <kbd>6</kbd></button>
+    <button role="tab" id="tab-logs" aria-controls="main" data-page="logs" tabindex="-1">Logs <kbd>7</kbd></button>
+  </div>
+</nav>
+<main id="main" role="tabpanel" tabindex="-1" aria-labelledby="tab-feed"></main>
+<dialog id="detail" aria-labelledby="detail-title">
+  <div class="dialog-head">
+    <h2 id="detail-title">Record</h2>
+    <button type="button" id="detail-close" aria-label="Close (Escape)">Close</button>
+  </div>
+  <div id="detail-body"></div>
+</dialog>
+<footer class="foot">
+  Keys: <kbd>1</kbd>-<kbd>7</kbd> pages, <kbd>/</kbd> search, <kbd>j</kbd>/<kbd>k</kbd> move in a list, <kbd>Enter</kbd> open, <kbd>Esc</kbd> close, <kbd>t</kbd> theme.
+  Everything here comes from this machine; nothing is loaded from the internet.
+</footer>
+<script src="assets/app.js"></script>
+</body>
+</html>

@@ -57,6 +57,9 @@ pub struct WorkerState {
     pub embed_backlog: AtomicI64,
     /// What the embedder is, or why there is none (for status).
     pub embed_note: Mutex<String>,
+    /// The embedder for query vectors (remote MCP calls, viewer search),
+    /// loaded on first use.
+    pub query_embedder: std::sync::OnceLock<Option<Arc<dyn cmr_search::Embedder>>>,
 }
 
 impl WorkerState {
@@ -76,6 +79,16 @@ impl WorkerState {
             max_attempts: self.config.queue.max_attempts.max(1),
             ..Default::default()
         }
+    }
+
+    /// The query embedder. Loads the model the first time (about 1 s); call
+    /// it off the async threads.
+    pub fn query_embedder(&self) -> Option<Arc<dyn cmr_search::Embedder>> {
+        self.query_embedder
+            .get_or_init(|| {
+                cmr_search::models::load_embedder(&self.data, &self.config.search).embedder
+            })
+            .clone()
     }
 
     pub fn request_shutdown(&self) {
@@ -197,6 +210,7 @@ async fn serve(data: DataDir, config: Config, token: String) -> Result<(), Start
         embed_wake: Notify::new(),
         embed_backlog: AtomicI64::new(-1),
         embed_note: Mutex::new(String::new()),
+        query_embedder: std::sync::OnceLock::new(),
     });
     WorkerInfo {
         pid: std::process::id(),

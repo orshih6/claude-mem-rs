@@ -1,0 +1,18 @@
+[package]
+name = "cmr-viewer"
+description = "The cmr web viewer: embedded HTML, CSS and JS, and the JSON it reads."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cmr-storage.workspace = true
+cmr-search.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
