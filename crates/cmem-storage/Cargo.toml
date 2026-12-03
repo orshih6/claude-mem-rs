@@ -1,0 +1,22 @@
+[package]
+name = "cmem-storage"
+description = "SQLite storage for claude-mem-rs: schema, migrations, FTS5, typed access and the crash-safe work queue."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
