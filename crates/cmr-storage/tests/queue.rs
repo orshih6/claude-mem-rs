@@ -256,7 +256,7 @@ fn recovery_expires_old_work() {
 /// like a worker killed in the middle of a job.
 #[test]
 fn crash_child() {
-    let Ok(path) = std::env::var("CMEM_TEST_CRASH_DB") else {
+    let Ok(path) = std::env::var("CMR_TEST_CRASH_DB") else {
         return;
     };
     let store = Store::open(&path).unwrap();
@@ -285,7 +285,7 @@ fn recovery_after_a_real_process_abort() {
 
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "crash_child", "--nocapture", "--test-threads=1"])
-        .env("CMEM_TEST_CRASH_DB", &path)
+        .env("CMR_TEST_CRASH_DB", &path)
         .status()
         .unwrap();
     assert!(!status.success(), "the child must have aborted");
