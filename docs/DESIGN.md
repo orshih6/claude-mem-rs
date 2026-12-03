@@ -415,8 +415,8 @@ is `cmr`.
 | `cmr-providers` | `Compressor` trait; `openai-compatible`, `claude-cli`, `none` | 2 |
 | `cmr-worker` | Queue runner, HTTP API (axum on tokio), context builder, lock and lifecycle | 2 |
 | `cmr-hooks` | Hook adapters (`claude-code`, `raw`), hook handlers, output envelopes | 2 |
-| `cmr-search` | Keyword, vector and hybrid search; `Embedder` trait; ONNX embedder (feature `onnx`) | 3 |
-| `cmr-mcp` | MCP server over stdio | 3 |
+| `cmr-search` | Keyword, vector and hybrid search; `Embedder` trait; ONNX embedder (feature `onnx`) | 3 (done) |
+| `cmr-mcp` | MCP server over stdio | 3 (done) |
 | `cmr-import` | claude-mem database importer | 4 |
 | `cmr-viewer` | Embedded HTML viewer and SSE | 4 |
 | `cmr` | The binary: `clap` CLI tying it together | 2 to 4 |
@@ -833,6 +833,177 @@ tests instead (`crates/cmr/tests/hooks.rs`), and the timeline format is
 checked against claude-mem's renderer code in `cmr-core` tests. Search
 parity in step 3 is where recordings add the most.
 
+### 4.9 Step 3 as built
+
+Step 3 follows 4.5 and 4.7. Departures and settled details:
+
+Crates: `cmr-search` (keyword, vectors, fusion, formats, timeline,
+back-fill, the model) and `cmr-mcp` (tools and the stdio server). The
+binary gains the commands listed below.
+
+**Keyword search** (`crates/cmr-search/src/keyword.rs`) follows
+claude-mem's steps: substring match for CJK, Thai and other unsegmented
+scripts; all words quoted and ANDed (bm25); if that finds nothing and the
+query has 3 or more words, any word, with words in 30 % or more of the
+rows dropped and at most 40 of the rarest kept (document frequency from an
+`fts5vocab` table). Prompts are searched with FTS5 too (improvement 13).
+
+**Filters** as claude-mem: project scope (merged projects included),
+`obs_type`, `type` (a category, or an observation type), `concepts`,
+`files` (substring of a read or changed path, `\` and `/` equal),
+`dateStart`/`dateEnd` (date, ISO time or epoch ms; a date-only end means
+the end of that UTC day), `orderBy`, `limit`, `offset`. **Change**: a
+`concepts` or observation-type filter limits the search to observations,
+and a `files` filter leaves out prompts. claude-mem silently ignored those
+filters for sessions and prompts, so a filtered search could return
+summaries that do not match the filter.
+
+**Vectors.** One vector per record (observation: title, subtitle,
+narrative, text and facts; summary: its six fields; prompt: its text),
+L2-normalized, compared by dot product, brute force over the scope's rows.
+Vectors are stored per model; switching model leaves the old vectors
+unused (they can be removed with `delete_embeddings_for_model`).
+
+**Hybrid ranking** (`engine.rs`): RRF, k = 60, of the keyword list and the
+vector list, as claude-mem. Settled details and changes:
+
+- The keyword list in hybrid mode is all-word hits followed by any-word
+  hits (from 2 words), so fusion has candidates the strict AND missed.
+- Vector hits below `search.min_similarity` (default 0.25) are left out.
+  claude-mem fuses Chroma's top N whatever their distance, so any weak
+  neighbour gets a fusion score.
+- **Change**: RRF ties go to the record with the higher vector similarity,
+  then to the newer one (claude-mem: newer only). A record found only by
+  meaning and a record found only by an exact word, each first in its own
+  list, tie under RRF; the one closer in meaning now wins. This is what
+  makes a planted semantic match rank above an unrelated keyword match
+  (`crates/cmr-search/tests/ranking.rs`).
+- The 90-day window (`search.recency_days`) applies to vector hits only,
+  and a date filter replaces it, as in claude-mem. Keyword hits have no
+  age limit.
+- No query text: the filters alone, newest first (claude-mem's
+  filter-only path).
+
+**The embedding model.**
+
+| | |
+|---|---|
+| Model | all-MiniLM-L6-v2, 384 dimensions, the model claude-mem uses through Chroma |
+| Source | `https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2`, revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41` |
+| Files | `onnx/model.onnx` (90,405,214 bytes, SHA-256 `6fd5d72f...6046452`), `vocab.txt` (231,508 bytes, SHA-256 `07eced37...08a3`); full hashes in `crates/cmr-search/src/models.rs` |
+| Licence | Apache-2.0 (model card on Hugging Face). `cmr models fetch` writes `LICENSE.txt` with the source, revision and licence next to the files |
+| Where | `<data>/models/all-MiniLM-L6-v2/` |
+| Fetched by | `cmr models fetch` only. Download over HTTPS (rustls, no system TLS), to a `.part` file, checked against the pinned hash, then renamed. `cmr models verify` and `cmr doctor` re-check the hashes |
+| Run by | tract (`tract-onnx`, pure Rust), cargo feature `onnx`, on by default. Mean pooling over the tokens, L2 normalization, one text per run (no padding) |
+
+**Change**: the tokenizer is our own BERT WordPiece implementation
+(`tokenizer.rs`, about 150 lines, reads only `vocab.txt`) instead of the
+`tokenizers` crate planned in 4.4. It follows `BertTokenizer` with the
+model's settings (lower case, accents stripped, CJK characters split,
+punctuation split), and avoids a large dependency tree. Checked on the
+real model: "A man is eating food." and "A man is eating a piece of
+bread." score 0.755, the same as sentence-transformers; an unrelated
+sentence scores -0.1 (`tests/onnx_model.rs`, ignored by default, runs only
+against an already fetched model and never downloads). Load takes about
+1 s and one text about 4 ms in a release build on an Apple M-series
+laptop, so no fallback to `ort` or `candle` is needed.
+
+`search.embedder` settles to: `auto` (default; the model when fetched,
+else keyword only), `onnx` (the same, named), `off` (keyword only),
+`fake` (the deterministic test embedder: hashed bag of words with a few
+synonym groups; used by the end-to-end tests through the real binary,
+never for real search).
+
+**Back-fill.** The worker runs an embedding task next to the queue
+runners (`crates/cmr-worker/src/embed.rs`). It loads the embedder at start
+(off the async threads), then embeds every record with no vector for the
+model, 32 at a time, with the database lock held only to read texts and to
+store vectors. It is woken after each stored result and by nudges
+(`save_memory` nudges a running worker), and wakes itself every 30 s.
+The first time a model is enabled, every old record is back-filled this
+way. The idle exit waits while records still need a vector. If the model
+fails to embed, the task stops until the next start instead of retrying
+in a loop, and `cmr worker status` shows why. **Change** from the plan
+"embeddings are computed in the worker's queue": vectors are not queue
+items. A vector is derived data that can always be rebuilt from the row,
+so it needs no attempts, leases or failure states; "records without a
+vector" is the queue.
+
+Hooks and the MCP server never load the model to write. The MCP server
+and `cmr search` load it lazily to embed a query, when it is fetched.
+
+**MCP server** (`cmr mcp`, `crates/cmr-mcp`). A small hand-written
+newline-delimited JSON-RPC loop, as 4.1 allowed instead of `rmcp`: the
+server needs only `initialize`, `ping`, `tools/list` and `tools/call`
+(plus empty `resources/list` and `prompts/list`), runs synchronously and
+reads SQLite directly, so no worker is needed for search. Protocol
+versions 2025-06-18, 2025-03-26 and 2024-11-05; an unknown version gets
+the newest. Unknown tool: error -32602; unknown method: -32601; a line
+that is not JSON: -32700. Search tools carry `readOnlyHint`.
+
+Tools and their differences from claude-mem's worker mode:
+
+| Tool | Same as claude-mem | Differences |
+|---|---|---|
+| `search` | Name, parameters (`query`, `limit`, `project`, `type`, `obs_type`, `dateStart`, `dateEnd`, `offset`, `orderBy`, plus the `concepts`/`files` filters claude-mem's route accepts), the index text: `Found N result(s) matching "q" (a obs, b sessions, c prompts)`, day headers, a table per file, `#<id>`, `#S<id>`, `#P<id>`, `″` for a repeated time, `~N` read tokens | `deep`, `projectId`, `platformSource` dropped (no raw-tool tier, no server runtime, Claude Code only). Concept/type filters limit to observations (above). File labels are relative to the MCP server's directory (claude-mem: the worker's). Response cut at 32 KB with claude-mem's marker |
+| `timeline` | `anchor` (number, `#n`, `S<n>`, ISO time) or `query`, `depth_before`, `depth_after` (default 10, at most 50), `project`; header lines, `<- **ANCHOR**`, session and prompt lines, per-file tables | When a side has fewer observations than the depth, the nearest summaries and prompts beyond the last observation are included (claude-mem bounds the window by observation times only, so a session's first prompt and its summary can fall out) |
+| `get_observations` | `ids` (at most 100, numbers or `"#n"`), `orderBy` (default `date_desc`; `relevance` keeps the given order), `limit`, `project`; claude-mem's `Selected observations (N). Retrieved data; evaluate it as evidence.` text with a heading per record (id, title and project, then type and UTC time), the body sections and `Files changed`, `Files read`, `Concepts`; 256 KB budget | An `S`/`P` id is an error that says so (claude-mem: a 400 from the worker). Fetching counts toward `relevance_count` |
+| `get_tool_uses` | `ids` (numeric id or `tool_use_id`), `limit` (default 100, max 200), `project`, `contentSessionId`; the `Selected raw tool I/O (n of m)` text, at most 5 shown, bounded trees | Tool input and output are already redacted (claude-mem stores them raw when redaction is off). When raw capture is off, the empty answer says so |
+| `save_memory` | `text`, `title`, `project`, `metadata`; type `discovery`, subtitle `Manual memory`, title from the first 60 characters; `Saved memory #id: title. Project: p.`, a repeat counted | Text, title and metadata go through tag stripping and redaction first. Notes live in a `manual-<project>` session with platform `manual`. `sourceFingerprint` replay lookup not built |
+| `session_start_context` | `project` or `projects` (last is primary), `full`; the SessionStart text | `platformSource`, `colors` dropped. `full` shows every observation's narrative with a 100,000-character budget |
+| `important_workflow` | The three-step help text | The `dumb_search` line removed (tool dropped, 3.9) |
+
+Not built, as decided in 3.9: `dumb_search`, `smart_*`, corpus,
+work-state, team, review-stack and `observation_*` tools.
+
+**CLI** (adds to 4.8): `status`, `search` (prints the `search` tool's
+index; `--project`, `--type`, `--obs-type`, `--concepts`, `--files`,
+`--since`, `--until`, `--order`, `--limit`, `--offset`), `timeline`,
+`show <id|S<id>|P<id>> [--json]`, `sessions`, `export [--project|--all]
+[--out]` (one JSON document, `0600` when written to a file), `delete
+observation|summary|prompt|session|project|all` (`project` and `all`
+need `--yes`), `config get|set`, `models list|fetch|verify`, `worker
+restart|logs [-n] [--follow]`, `mcp`. `doctor` adds the search line and
+the model hash check.
+
+- `config set` edits `config.toml` with `toml_edit`, so comments and
+  layout stay. The value is read as TOML, else as a string. The result
+  must load (known keys, valid chain) or nothing is written.
+- **Deletes** go through the tables: FTS triggers remove index entries,
+  embedding triggers remove vectors, foreign keys cascade a session to its
+  observations, summaries, prompts, tool events and queue items, and the
+  session's `kv` marks (file-context dedup, subagent marker) are removed.
+  Every delete runs with `secure_delete` on, so freed pages are zeroed.
+  `delete project` and `delete all` then rebuild the FTS indexes
+  (`optimize`), `VACUUM` and checkpoint the WAL, so the deleted text is
+  gone from the files too (tested by reading the files' bytes).
+  **Improvement** over claude-mem, whose deletes leave Chroma documents
+  behind unless the sync succeeds.
+- `delete project` removes the project's sessions and any row stored under
+  its name. Rows of other projects merged into it keep their own project
+  and stay.
+
+Parity: rust-anything was not used in step 3 either. Recording claude-mem's
+search routes needs its worker running under Bun on a seeded database,
+with its sandbox; neither Bun nor the sandbox is installed here, and the
+formats are short and were ported from the source line by line
+(`SearchManager.ts`, `FormattingService.ts`, `mcp-text-format.ts`,
+`progressive-search.ts`, `timeline-formatting.ts`). The checks are
+hand-written: format tests in `cmr-search`, and end-to-end MCP tests in
+`crates/cmr/tests/mcp.rs` that assert claude-mem's lines. Recordings stay
+possible in step 4 if Bun is available.
+
+Tests added in step 3: ranking with the fake embedder
+(`crates/cmr-search/tests/ranking.rs`: keyword with no model, any-word
+fallback, CJK, the planted semantic match, both legs on top, recency
+window, filters, scope, date order and paging, summaries and prompts,
+back-fill and vector removal); MCP over stdio with real JSON-RPC
+(`crates/cmr/tests/mcp.rs`: every tool on the shared fixture, protocol
+errors and notifications, hybrid search with the worker back-filling);
+CLI on a temporary data directory (`crates/cmr/tests/cli.rs`). The shared
+fixture is `common::filled(embedder)`: the scripted session of step 2
+through the real hooks and worker, with raw tool events on.
+
 ## 5. Improvements over claude-mem
 
 Each one is a stated change in behaviour.
@@ -854,6 +1025,8 @@ Each one is a stated change in behaviour.
 | 13 | Prompts are FTS-searchable | claude-mem searches prompts with LIKE (`SessionSearch.ts`). |
 | 14 | Lower memory and start-up | Target: worker under 30 MB resident without the embedding model, hooks under 30 ms. Checked by a benchmark in step 4 against claude-mem under the same conditions. |
 | 15 | Real tests for the cost and crash rules | Queue recovery after a real process abort is tested (`crates/cmr-storage/tests/queue.rs`). |
+| 16 | Deletes really delete | Rows, FTS entries, vectors and `kv` marks go together; `secure_delete`, and after a project or full delete `VACUUM` and a WAL checkpoint, so the text is gone from disk (4.9). |
+| 17 | Filters that apply | A concept or type filter no longer returns unfiltered summaries and prompts (4.9). |
 
 ## 6. Test plan
 
@@ -888,8 +1061,8 @@ of every step.
   outputs.
 - Worker: queue runner with a fake provider (crash mid-item, pause on quota,
   release on shutdown); HTTP API with and without token.
-- Search: keyword, vector with `FakeEmbedder`, hybrid fusion order.
-- MCP: JSON-RPC conversation tests over in-memory pipes.
+- Search (done in step 3): keyword, vector with `FakeEmbedder`, hybrid fusion order.
+- MCP (done in step 3): JSON-RPC conversations with the real `cmr mcp` process over stdio pipes.
 
 **Behaviour checked against claude-mem.** With
 [rust-anything](https://github.com/erkamyaman/rust-anything), read for this
