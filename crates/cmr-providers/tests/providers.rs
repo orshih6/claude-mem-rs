@@ -261,9 +261,11 @@ async fn claude_cli_workdir_is_private_and_removed() {
     // The stub records its working directory and that directory's mode in
     // one file, written whole (a temporary file, then a rename), before its
     // body runs: the record is either complete or absent.
+    // GNU stat is tried first: on Linux `stat -f` means the file system and
+    // succeeds with other output, while BSD stat rejects `-c` and falls through.
     let record = |body: &str| {
         format!(
-            "d=\"$(dirname \"$0\")\"\n{{ pwd -P; stat -f %Lp . 2>/dev/null || stat -c %a .; }} > \"$d/record.tmp\" && mv \"$d/record.tmp\" \"$d/record.txt\"\n{body}"
+            "d=\"$(dirname \"$0\")\"\n{{ pwd -P; stat -c %a . 2>/dev/null || stat -f %Lp .; }} > \"$d/record.tmp\" && mv \"$d/record.tmp\" \"$d/record.txt\"\n{body}"
         )
     };
     for (body, timed_out) in [
