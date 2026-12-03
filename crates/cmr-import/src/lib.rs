@@ -19,11 +19,13 @@
 //!   on their source row (or, for a row with no source key, the same turn
 //!   and text), tool events on (session, tool_use_id), legacy rows
 //!   on (table, primary key). A second run adds nothing.
-//! - **Cleaned like hooked text.** Every text value is run through the same
-//!   privacy-tag stripping and secret redaction the hooks apply
+//! - **Cleaned like hooked text.** Every content text value is run through
+//!   the same privacy-tag stripping and secret redaction the hooks apply
 //!   (`cmr_core::privacy::Redactor`, from the store's `[privacy]` config)
-//!   before it is written. Key columns (`id`, `*_id`, `*_epoch`,
-//!   `content_hash`) are left as they are so a second run matches.
+//!   before it is written. Keys and identifiers (`id`, `*_id`, `*_epoch`,
+//!   hashes, project, platform, status, type, tool name, cwd, timestamps;
+//!   see `is_identifier_column`) are left as they are, as the hooks leave
+//!   them, so records stay under their project and a second run matches.
 //! - **All or nothing.** The whole import is one `BEGIN IMMEDIATE`
 //!   transaction.
 
@@ -366,6 +368,38 @@ fn is_key_column(col: &str) -> bool {
     col == "id" || col == "content_hash" || col.ends_with("_id") || col.ends_with("_epoch")
 }
 
+/// Columns that name or classify a record instead of holding what was
+/// said or done: projects, platforms, statuses, types, tool and model
+/// names, working directories, timestamps, revisions and hashes. The hooks
+/// never redact these (they clean only the prompt, tool input and output
+/// and the last message), so the importer leaves them alone too: a privacy
+/// pattern that matches a project name must not move the session to
+/// another project or change its natural key. Any other text column,
+/// including one this list does not know, is content and is cleaned.
+fn is_identifier_column(col: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "project",
+        "merged_into_project",
+        "platform_source",
+        "status",
+        "type",
+        "kind",
+        "lane",
+        "tool_name",
+        "cwd",
+        "observed_billing",
+        "sync_rev",
+        "workspace_sync_account",
+        "epoch",
+        "seq",
+        "k",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "_at", "_ms", "_type", "_status", "_source", "_model", "_rev", "_sha256", "_hash",
+    ];
+    is_key_column(col) || NAMES.contains(&col) || SUFFIXES.iter().any(|s| col.ends_with(s))
+}
+
 /// One text value cleaned as a hook cleans it. JSON text (tool input,
 /// metadata, lists) is cleaned value by value, so a secret under a key
 /// such as `"password"` is redacted too; unchanged JSON keeps its form.
@@ -384,14 +418,15 @@ fn clean_value(redactor: &Redactor, text: &str) -> String {
     redactor.clean_text(text)
 }
 
-/// The row with every content text value cleaned, and how many changed.
+/// The row with every content text value cleaned (identifiers are left as
+/// they are), and how many changed.
 fn clean_row(redactor: &Redactor, row: &Row) -> (Row, usize) {
     let mut changed = 0;
     let out = row
         .iter()
         .map(|(k, v)| {
             let v = match v {
-                SqlValue::Text(s) if !is_key_column(k) => {
+                SqlValue::Text(s) if !is_identifier_column(k) => {
                     let c = clean_value(redactor, s);
                     if c != *s {
                         changed += 1;

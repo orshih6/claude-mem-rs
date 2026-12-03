@@ -526,3 +526,78 @@ fn a_prompt_cmr_captured_itself_is_matched_by_turn_and_text() {
     assert_eq!(again.tables["user_prompts"].existing, 3);
     assert_eq!(again.tables["private_prompt_turns"].existing, 1);
 }
+
+/// Only content is redacted. A custom pattern that matches a project
+/// name, a platform, a status or a type leaves those identifiers alone
+/// (so the session stays under its project and a second run matches),
+/// while content that matches is still redacted.
+#[test]
+fn identifiers_are_never_redacted_only_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    {
+        let c = Connection::open(src.join("claude-mem.db")).unwrap();
+        c.execute(
+            "UPDATE observations SET narrative = narrative || ' see ACME-42 in shop' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let opts = Options {
+        privacy: cmr_core::config::PrivacyConfig {
+            custom_patterns: vec![cmr_core::config::CustomPattern {
+                name: "client".into(),
+                regex: r"\b(shop|claude|active|discovery|Edit)\b|ACME-\d+".into(),
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+    let r = import(&mut store, &src, &opts).unwrap();
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM sessions WHERE project = 'shop' AND platform_source = 'claude' AND status = 'active'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM observations WHERE project = 'shop' AND type = 'discovery'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM tool_events WHERE project = 'shop' AND tool_name = 'Edit'"
+        ),
+        1
+    );
+    for sql in [
+        "SELECT COUNT(*) FROM sessions WHERE project LIKE '%<redacted%' OR platform_source LIKE '%<redacted%'",
+        "SELECT COUNT(*) FROM observations WHERE project LIKE '%<redacted%' OR type LIKE '%<redacted%'",
+        "SELECT COUNT(*) FROM tool_events WHERE project LIKE '%<redacted%' OR tool_name LIKE '%<redacted%'",
+    ] {
+        assert_eq!(count(&store, sql), 0, "{sql}");
+    }
+    // Content is still cleaned.
+    let narrative: String = store
+        .connection()
+        .query_row(
+            "SELECT narrative FROM observations WHERE narrative LIKE '%see %'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        narrative.ends_with("see <redacted type='client'/> in <redacted type='client'/>"),
+        "{narrative}"
+    );
+    // A second run matches every row and fails on nothing.
+    let again = import(&mut store, &src, &opts).unwrap();
+    assert_eq!(again.imported_total(), 0, "{again:?}");
+}

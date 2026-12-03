@@ -1179,15 +1179,23 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
   observation whose session row is missing gets a placeholder session
   (platform `claude-mem-import`), so nothing is lost.
 - **Change (step 5)**: imported text is cleaned like hooked text. Every
-  text value except key columns (`id`, `*_id`, `*_epoch`,
-  `content_hash`) goes through the `[privacy]` tag stripping and secret
+  content text value goes through the `[privacy]` tag stripping and secret
   redaction of 3.12 before it is written: observations, summaries,
-  prompts, tool input and output, unmapped columns and legacy rows. JSON
+  prompts, tool input and output, unmapped columns and legacy rows' free
+  text. Keys and identifiers are left as they are, as the hooks leave
+  them (they clean only the prompt, tool input and output and the last
+  message): `id`, `*_id`, `*_epoch`, hashes, project, platform, status,
+  type, kind, tool name, cwd, model names, timestamps and revisions
+  (`is_identifier_column`). Otherwise a custom pattern that matches a
+  project name put the session under `<redacted .../>`, out of reach of
+  that project's context and search, and one that matched the platform
+  changed the session's natural key, so a second run failed. A column the
+  list does not know counts as content and is cleaned. JSON
   text is cleaned value by value (so `{"db_password": ...}` is caught too).
   claude-mem redacts nothing by default, so without this a token in its
   database reached ours. A prompt that was entirely `<private>` becomes a
   private turn with no text. The import prints how many values were
-  changed. Key columns are untouched, so a second run still matches.
+  changed. Identifiers are untouched, so a second run still matches.
 - Unmapped columns go to `extra` as JSON with `"source": "claude-mem"` and
   the source row's id as `claude_mem_id`. `observation_files` is rebuilt
   from the file lists; FTS follows through the triggers and is checked
