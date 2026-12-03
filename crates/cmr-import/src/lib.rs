@@ -16,11 +16,18 @@
 //!   on (session, content hash), summaries on (session, time, turn), prompts
 //!   on (session, turn), tool events on (session, tool_use_id), legacy rows
 //!   on (table, primary key). A second run adds nothing.
+//! - **Cleaned like hooked text.** Every text value is run through the same
+//!   privacy-tag stripping and secret redaction the hooks apply
+//!   (`cmr_core::privacy::Redactor`, from the store's `[privacy]` config)
+//!   before it is written. Key columns (`id`, `*_id`, `*_epoch`,
+//!   `content_hash`) are left as they are so a second run matches.
 //! - **All or nothing.** The whole import is one transaction.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use cmr_core::config::PrivacyConfig;
+use cmr_core::privacy::Redactor;
 use cmr_storage::import_map::{self, Target};
 use cmr_storage::{observation_content_hash, parse_list, Db, Store};
 use rusqlite::types::Value as SqlValue;
@@ -86,6 +93,9 @@ pub struct ImportReport {
     /// missing in the source.
     pub placeholder_sessions: usize,
     pub notes: Vec<String>,
+    /// Text values of written rows that lost a privacy-tag block or had a
+    /// secret redacted on the way in.
+    pub redacted: usize,
     /// True when nothing was written (a dry run).
     pub dry_run: bool,
 }
@@ -293,9 +303,58 @@ struct Maps {
     observation_id: HashMap<i64, i64>,
 }
 
+#[derive(Default)]
 pub struct Options {
     /// Roll back at the end instead of committing.
     pub dry_run: bool,
+    /// Tag stripping and redaction for imported text, as for hooked text.
+    pub privacy: PrivacyConfig,
+}
+
+/// Columns that are keys, not content: never rewritten, so matching on a
+/// second run still works.
+fn is_key_column(col: &str) -> bool {
+    col == "id" || col == "content_hash" || col.ends_with("_id") || col.ends_with("_epoch")
+}
+
+/// One text value cleaned as a hook cleans it. JSON text (tool input,
+/// metadata, lists) is cleaned value by value, so a secret under a key
+/// such as `"password"` is redacted too; unchanged JSON keeps its form.
+fn clean_value(redactor: &Redactor, text: &str) -> String {
+    let t = text.trim_start();
+    if t.starts_with('{') || t.starts_with('[') {
+        if let Ok(v) = serde_json::from_str::<Value>(text) {
+            let cleaned = redactor.clean_json(&v);
+            return if cleaned == v {
+                text.to_string()
+            } else {
+                cleaned.to_string()
+            };
+        }
+    }
+    redactor.clean_text(text)
+}
+
+/// The row with every content text value cleaned, and how many changed.
+fn clean_row(redactor: &Redactor, row: &Row) -> (Row, usize) {
+    let mut changed = 0;
+    let out = row
+        .iter()
+        .map(|(k, v)| {
+            let v = match v {
+                SqlValue::Text(s) if !is_key_column(k) => {
+                    let c = clean_value(redactor, s);
+                    if c != *s {
+                        changed += 1;
+                    }
+                    SqlValue::Text(c)
+                }
+                other => other.clone(),
+            };
+            (k.clone(), v)
+        })
+        .collect();
+    (out, changed)
 }
 
 /// Imports the claude-mem database at `source` (a file, or a data directory
@@ -327,6 +386,7 @@ pub fn import(
             .flatten();
     }
 
+    let redactor = Redactor::new(&opts.privacy);
     let conn = store.connection();
     let tx = conn.unchecked_transaction().map_err(dst_err)?;
     let db = Db::new(&tx);
@@ -347,7 +407,9 @@ pub fn import(
         }
         let rows = read_rows(&src.conn, table)?;
         let mut count = TableCount::default();
-        for row in &rows {
+        for raw in &rows {
+            let (cleaned, changed) = clean_row(&redactor, raw);
+            let row = &cleaned;
             let outcome = match table {
                 "sdk_sessions" => import_session(&db, row, &mut maps),
                 "observations" => import_observation(&db, row, &mut maps, &mut report),
@@ -359,7 +421,10 @@ pub fn import(
             }
             .map_err(dst_err)?;
             match outcome {
-                Outcome::Imported => count.imported += 1,
+                Outcome::Imported => {
+                    count.imported += 1;
+                    report.redacted += changed;
+                }
                 Outcome::Existing => count.existing += 1,
                 Outcome::Skipped(why) => {
                     count.skipped += 1;
@@ -383,7 +448,9 @@ pub fn import(
         let pk = primary_key(&src.conn, table)?;
         let rows = read_rows(&src.conn, table)?;
         let mut count = TableCount::default();
-        for row in &rows {
+        for raw in &rows {
+            let (cleaned, changed) = clean_row(&redactor, raw);
+            let row = &cleaned;
             let key = if pk.is_empty() {
                 // No declared key: the row's content is its key.
                 let all: Vec<Value> = row.values().map(to_json).collect();
@@ -412,6 +479,7 @@ pub fn import(
                 count.existing += 1;
             } else {
                 count.imported += 1;
+                report.redacted += changed;
             }
         }
         if !rows.is_empty() {

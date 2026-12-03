@@ -651,8 +651,13 @@ pub fn import_claude_mem(
     path: &std::path::Path,
     dry_run: bool,
 ) -> Result<(), String> {
+    let (cfg, _) = Config::load(&data).map_err(err)?;
     let mut store = open(&data)?;
-    let r = cmr_import::import(&mut store, path, &cmr_import::Options { dry_run }).map_err(err)?;
+    let opts = cmr_import::Options {
+        dry_run,
+        privacy: cfg.privacy.clone(),
+    };
+    let r = cmr_import::import(&mut store, path, &opts).map_err(err)?;
     println!(
         "{} {} (claude-mem schema {})",
         if dry_run {
@@ -683,6 +688,10 @@ pub fn import_claude_mem(
             r.placeholder_sessions
         );
     }
+    println!(
+        "  {} value(s) had a <private> block removed or a secret redacted on the way in",
+        r.redacted
+    );
     for n in &r.notes {
         println!("  note: {n}");
     }

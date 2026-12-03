@@ -379,6 +379,7 @@ dependencies = [
 name = "cmr-import"
 version = "0.1.0"
 dependencies = [
+ "cmr-core",
  "cmr-storage",
  "hex",
  "rusqlite",

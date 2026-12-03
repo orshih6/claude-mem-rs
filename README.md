@@ -229,7 +229,9 @@ database file. The import:
   directory first, so not even `-wal` or `-shm` files appear next to it;
 - copies sessions, observations, summaries, prompts (private turns too) and
   raw tool uses; columns cmr has no place for are kept with each row, and
-  tables of features cmr does not have are kept verbatim;
+  tables of features cmr does not have are kept as rows;
+- removes `<private>` blocks and redacts secrets in everything it copies,
+  as the hooks do, and says how many values it changed;
 - is one transaction, and safe to run twice: rows already present are
   recognized and skipped;
 - prints `cmr config set` commands for the claude-mem settings that have a

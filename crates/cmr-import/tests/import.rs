@@ -49,7 +49,15 @@ fn imports_everything_once_and_never_touches_the_source() {
     let before = snapshot(&src);
     let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
 
-    let r = import(&mut store, &src, &Options { dry_run: false }).unwrap();
+    let r = import(
+        &mut store,
+        &src,
+        &Options {
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(r.source_schema, Some(77));
     assert_eq!(r.tables["sdk_sessions"].imported, 2);
     assert_eq!(r.tables["observations"].imported, 4);
@@ -129,7 +137,15 @@ fn imports_everything_once_and_never_touches_the_source() {
     assert_eq!(count(&store, "SELECT COUNT(*) FROM pending_work"), 0);
 
     // A second run adds nothing.
-    let again = import(&mut store, &src, &Options { dry_run: false }).unwrap();
+    let again = import(
+        &mut store,
+        &src,
+        &Options {
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(again.imported_total(), 0, "{:?}", again.tables);
     assert_eq!(again.tables["observations"].existing, 4);
     assert_eq!(again.tables["pending_messages"].existing, 1);
@@ -144,7 +160,15 @@ fn dry_run_writes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let src = claude_mem_dir(tmp.path());
     let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
-    let r = import(&mut store, &src, &Options { dry_run: true }).unwrap();
+    let r = import(
+        &mut store,
+        &src,
+        &Options {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(r.dry_run);
     assert_eq!(r.tables["observations"].imported, 4);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM observations"), 0);
@@ -169,7 +193,15 @@ fn a_session_cmr_already_has_is_joined_not_duplicated() {
             started_at_epoch: None,
         })
         .unwrap();
-    let r = import(&mut store, &src, &Options { dry_run: false }).unwrap();
+    let r = import(
+        &mut store,
+        &src,
+        &Options {
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(r.tables["sdk_sessions"].existing, 1);
     assert_eq!(r.tables["sdk_sessions"].imported, 1);
     assert_eq!(count(&store, "SELECT COUNT(*) FROM sessions"), 2);
@@ -194,7 +226,10 @@ fn a_database_file_path_works_and_other_files_are_refused() {
     let r = import(
         &mut store,
         &src.join("claude-mem.db"),
-        &Options { dry_run: true },
+        &Options {
+            dry_run: true,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(r.tables["observations"].imported, 4);
@@ -202,7 +237,10 @@ fn a_database_file_path_works_and_other_files_are_refused() {
     let missing = import(
         &mut store,
         &tmp.path().join("nope"),
-        &Options { dry_run: true },
+        &Options {
+            dry_run: true,
+            ..Default::default()
+        },
     );
     assert!(missing.is_err());
     let other = tmp.path().join("other.db");
@@ -210,7 +248,15 @@ fn a_database_file_path_works_and_other_files_are_refused() {
         .unwrap()
         .execute_batch("CREATE TABLE t (x)")
         .unwrap();
-    let err = import(&mut store, &other, &Options { dry_run: true }).unwrap_err();
+    let err = import(
+        &mut store,
+        &other,
+        &Options {
+            dry_run: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
     assert!(
         err.to_string().contains("not a claude-mem database"),
         "{err}"
@@ -230,7 +276,15 @@ fn a_wal_source_is_read_without_creating_files_next_to_it() {
     }
     let before = snapshot(&src);
     let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
-    let r = import(&mut store, &src, &Options { dry_run: false }).unwrap();
+    let r = import(
+        &mut store,
+        &src,
+        &Options {
+            dry_run: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(r.tables["observations"].imported, 4);
     assert_eq!(
         snapshot(&src),
@@ -257,4 +311,77 @@ fn settings_that_differ_become_config_commands() {
             "cmr config set context.observations '25'".to_string(),
         ]
     );
+}
+
+/// Imported text gets the same tag stripping and redaction as hooked text:
+/// no secret or private block from the source reaches the store's file.
+#[test]
+fn imported_text_is_stripped_and_redacted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    let gh = format!("ghp_{}", "a1B2".repeat(9));
+    let ant = format!("sk-ant-api03-{}", "x9Y8".repeat(8));
+    {
+        let c = Connection::open(src.join("claude-mem.db")).unwrap();
+        c.execute(
+            "UPDATE observations SET narrative = narrative || ' token ' || ?1 WHERE id = 1",
+            [&gh],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE user_prompts SET prompt_text = 'use ' || ?1 || ' <private>hunter2-in-a-tag</private> now' WHERE id = 1",
+            [&ant],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tool_uses SET tool_input = '{\"db_password\":\"correct-horse-battery\"}',
+                tool_response = ?1 WHERE id = 1",
+            [format!("{{\"stdout\":\"GH={gh}\"}}")],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE session_summaries SET notes = '<private>secret-summary-note</private>' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE pending_messages SET tool_response = ?1 WHERE id = 1",
+            [format!("key {ant}")],
+        )
+        .unwrap();
+    }
+    let db = tmp.path().join("cmr/memory.db");
+    let mut store = Store::open(&db).unwrap();
+    let r = import(&mut store, &src, &Options::default()).unwrap();
+    // narrative, prompt text, tool input, tool response, notes, legacy row.
+    assert_eq!(r.redacted, 6, "{r:?}");
+    let again = import(&mut store, &src, &Options::default()).unwrap();
+    assert_eq!(again.imported_total(), 0, "{again:?}");
+    assert_eq!(again.redacted, 0);
+
+    let prompt: String = store
+        .connection()
+        .query_row(
+            "SELECT prompt_text FROM user_prompts WHERE prompt_number = 1 AND content_session_id = 'cc-session-a'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(prompt, "use <redacted type='anthropic_key'/>  now");
+    drop(store);
+    // Nothing secret anywhere in the store's files.
+    let mut bytes = Vec::new();
+    for e in std::fs::read_dir(db.parent().unwrap()).unwrap() {
+        bytes.extend(std::fs::read(e.unwrap().path()).unwrap());
+    }
+    let all = String::from_utf8_lossy(&bytes);
+    for secret in [
+        gh.as_str(),
+        ant.as_str(),
+        "hunter2-in-a-tag",
+        "correct-horse-battery",
+        "secret-summary-note",
+    ] {
+        assert!(!all.contains(secret), "{secret} reached the store");
+    }
 }

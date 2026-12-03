@@ -1152,6 +1152,16 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
   with no memory session id gets `cm-<platform>-<content id>`. An
   observation whose session row is missing gets a placeholder session
   (platform `claude-mem-import`), so nothing is lost.
+- **Change (step 5)**: imported text is cleaned like hooked text. Every
+  text value except key columns (`id`, `*_id`, `*_epoch`,
+  `content_hash`) goes through the `[privacy]` tag stripping and secret
+  redaction of 3.12 before it is written: observations, summaries,
+  prompts, tool input and output, unmapped columns and legacy rows. JSON
+  text is cleaned value by value (so `{"db_password": ...}` is caught too).
+  claude-mem redacts nothing by default, so without this a token in its
+  database reached ours. A prompt that was entirely `<private>` becomes a
+  private turn with no text. The import prints how many values were
+  changed. Key columns are untouched, so a second run still matches.
 - Unmapped columns go to `extra` as JSON with `"source": "claude-mem"` and
   the source row's id as `claude_mem_id`. `observation_files` is rebuilt
   from the file lists; FTS follows through the triggers and is checked
