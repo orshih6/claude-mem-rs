@@ -1173,6 +1173,17 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
   are kept. The turn-and-text fallback never matches a row that has a
   different source key: two claude-mem prompts with the same turn and
   the same text ("continue" twice) are two rows.
+- **Change (step 5)**: a row with no source key absorbs at most one
+  source row. The first claude-mem prompt that matches it by turn and
+  text is recorded in the row's `extra` as `claude_mem_source_key`; later
+  runs match that source row by this key, and no other source row matches
+  the row by text again. Before, every claude-mem prompt with that turn
+  and text matched the same row, so with "continue" captured once by cmr
+  and twice in claude-mem the second claude-mem prompt was dropped as
+  "already here". The key goes in `extra`, not in `source_key`, so the
+  row stays under the one-prompt-per-turn rule that cmr's own capture
+  (`insert_prompt`, an upsert on (session, turn) for rows without a
+  source key) relies on.
 - A session cmr already captured (same Claude Code session id) is joined:
   claude-mem's rows go under cmr's memory session id. A claude-mem session
   with no memory session id gets `cm-<platform>-<content id>`. An
@@ -1196,6 +1207,23 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
   database reached ours. A prompt that was entirely `<private>` becomes a
   private turn with no text. The import prints how many values were
   changed. Identifiers are untouched, so a second run still matches.
+- **Change (step 5)**: a re-import repairs what the earlier build did to
+  identifiers. A store it imported with a custom pattern that matched a
+  platform or project holds `<redacted type='...'/>` there. Looked up by
+  (platform, content session id) such a session was not found, so the
+  import inserted it again and failed on the unique memory session id; with
+  only the project redacted the run succeeded but the records stayed under
+  the redacted project. Now a session not found by its natural key is also
+  looked up by its memory session id (a key, never redacted), or by its
+  content session id when its stored platform holds a redaction marker.
+  For every row the import finds already present (sessions, placeholder
+  sessions, observations, summaries, tool events), an identifier column
+  whose stored value holds a redaction marker is set to the source's value
+  (`repair_identifiers`), unless the source value holds a marker itself.
+  Nothing is duplicated. The import prints how many rows it repaired. A
+  value without a marker is never changed, so a store without such rows
+  behaves as before, and a session cmr captured itself keeps its own
+  project and platform.
 - Unmapped columns go to `extra` as JSON with `"source": "claude-mem"` and
   the source row's id as `claude_mem_id`. `observation_files` is rebuilt
   from the file lists; FTS follows through the triggers and is checked

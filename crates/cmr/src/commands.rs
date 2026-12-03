@@ -688,6 +688,12 @@ pub fn import_claude_mem(
             r.placeholder_sessions
         );
     }
+    if r.repaired > 0 {
+        println!(
+            "  {} row(s) from an earlier import had a redacted project, platform or other identifier restored",
+            r.repaired
+        );
+    }
     println!(
         "  {} value(s) had a <private> block removed or a secret redacted on the way in",
         r.redacted

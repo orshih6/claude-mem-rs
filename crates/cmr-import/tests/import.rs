@@ -601,3 +601,154 @@ fn identifiers_are_never_redacted_only_content() {
     let again = import(&mut store, &src, &opts).unwrap();
     assert_eq!(again.imported_total(), 0, "{again:?}");
 }
+
+/// A store imported by an earlier build that also redacted identifiers:
+/// a custom pattern that matched the platform or the project left
+/// `<redacted type='client'/>` there. A new import finds those rows by keys
+/// redaction never touched, restores the identifiers from the source,
+/// duplicates nothing and says how many rows it repaired.
+#[test]
+fn a_reimport_repairs_identifiers_an_earlier_build_redacted() {
+    const M: &str = "<redacted type='client'/>";
+    // (what the earlier build redacted, rows expected to be repaired)
+    let cases: [(&str, usize); 2] = [
+        (
+            // Platform and project: the session's natural key is gone.
+            // Only values the source has: a NULL was never redacted.
+            "UPDATE sessions SET platform_source = ?1, project = ?1,
+                 cwd = CASE WHEN cwd IS NULL THEN NULL ELSE ?1 END;
+             UPDATE observations SET project = ?1, type = ?1;
+             UPDATE summaries SET project = ?1;
+             UPDATE tool_events SET project = ?1, tool_name = ?1, cwd = ?1;",
+            2 + 4 + 1 + 1,
+        ),
+        (
+            // Project only: the import ran, but records stayed out of reach.
+            "UPDATE sessions SET project = ?1;
+             UPDATE observations SET project = ?1;",
+            2 + 4,
+        ),
+    ];
+    for (damage, expected) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = claude_mem_dir(tmp.path());
+        let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+        import(&mut store, &src, &Options::default()).unwrap();
+        let tables = ["sessions", "observations", "summaries", "tool_events"];
+        let before: Vec<i64> = tables
+            .iter()
+            .map(|t| count(&store, &format!("SELECT COUNT(*) FROM {t}")))
+            .collect();
+        for stmt in damage.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            store.connection().execute(stmt, [M]).unwrap();
+        }
+        assert!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM sessions WHERE project LIKE '%<redacted%'"
+            ) > 0
+        );
+
+        let r = import(&mut store, &src, &Options::default()).unwrap();
+        assert_eq!(r.repaired, expected, "{damage}: {r:?}");
+        assert_eq!(r.imported_total(), 0, "{damage}: {r:?}");
+        let after: Vec<i64> = tables
+            .iter()
+            .map(|t| count(&store, &format!("SELECT COUNT(*) FROM {t}")))
+            .collect();
+        assert_eq!(after, before, "{damage}: nothing duplicated");
+        for sql in [
+            "SELECT COUNT(*) FROM sessions WHERE project LIKE '%<redacted%' OR platform_source LIKE '%<redacted%' OR cwd LIKE '%<redacted%'",
+            "SELECT COUNT(*) FROM observations WHERE project LIKE '%<redacted%' OR type LIKE '%<redacted%'",
+            "SELECT COUNT(*) FROM summaries WHERE project LIKE '%<redacted%'",
+            "SELECT COUNT(*) FROM tool_events WHERE project LIKE '%<redacted%' OR tool_name LIKE '%<redacted%' OR cwd LIKE '%<redacted%'",
+        ] {
+            assert_eq!(count(&store, sql), 0, "{damage}: {sql}");
+        }
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM sessions WHERE content_session_id = 'cc-session-a'
+                   AND platform_source = 'claude' AND project = 'shop'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM observations WHERE project = 'shop' AND type = 'discovery'"
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM tool_events WHERE project = 'shop' AND tool_name = 'Edit' AND cwd = '/work/shop'"
+            ),
+            1
+        );
+        // Repaired once; a further run finds nothing to repair or add.
+        let again = import(&mut store, &src, &Options::default()).unwrap();
+        assert_eq!(again.repaired, 0, "{again:?}");
+        assert_eq!(again.imported_total(), 0, "{again:?}");
+    }
+}
+
+/// A prompt cmr captured itself (no source key) absorbs at most one
+/// claude-mem prompt. With "continue" captured once at turn 4 and two
+/// "continue" prompts at turn 4 in claude-mem, the first is matched and
+/// the second is imported; a further run adds nothing.
+#[test]
+fn a_captured_prompt_absorbs_only_one_source_prompt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    {
+        let c = Connection::open(src.join("claude-mem.db")).unwrap();
+        for (epoch, native) in [
+            (1796033500000_i64, "native-c1"),
+            (1796033560000, "native-c2"),
+        ] {
+            c.execute(
+                "INSERT INTO user_prompts (session_db_id, content_session_id, prompt_number, prompt_text,
+                    created_at, created_at_epoch, native_prompt_id)
+                 VALUES (1, 'cc-session-a', 4, 'continue', '2026-11-30T10:11:40.000Z', ?1, ?2)",
+                rusqlite::params![epoch, native],
+            )
+            .unwrap();
+        }
+    }
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+    import(&mut store, &src, &Options::default()).unwrap();
+    // As if cmr's hooks had captured "continue" at turn 4 themselves, once.
+    store
+        .connection()
+        .execute_batch(
+            "DELETE FROM user_prompts WHERE prompt_number = 4 AND prompt_text = 'continue';
+             INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text,
+                 is_private, created_at_epoch)
+             SELECT id, content_session_id, 4, 'continue', 0, 1796033500000
+               FROM sessions WHERE content_session_id = 'cc-session-a';",
+        )
+        .unwrap();
+    let continues =
+        "SELECT COUNT(*) FROM user_prompts WHERE prompt_number = 4 AND prompt_text = 'continue'";
+    assert_eq!(count(&store, continues), 1);
+
+    let r = import(&mut store, &src, &Options::default()).unwrap();
+    assert_eq!(r.tables["user_prompts"].imported, 1, "{r:?}");
+    assert_eq!(r.tables["user_prompts"].existing, 4, "{r:?}");
+    assert_eq!(count(&store, continues), 2);
+    // The captured row keeps its place in the one-per-turn rule.
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM user_prompts WHERE prompt_number = 4 AND source_key IS NULL"
+        ),
+        1
+    );
+
+    let again = import(&mut store, &src, &Options::default()).unwrap();
+    assert_eq!(again.imported_total(), 0, "{again:?}");
+    assert_eq!(again.tables["user_prompts"].existing, 5);
+    assert_eq!(count(&store, continues), 2);
+}

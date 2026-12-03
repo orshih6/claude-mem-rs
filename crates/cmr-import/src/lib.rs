@@ -16,8 +16,8 @@
 //! - **Safe to run twice.** Each row is matched on its natural key before it
 //!   is inserted: sessions on (platform, content session id), observations
 //!   on (session, content hash), summaries on (session, time, turn), prompts
-//!   on their source row (or, for a row with no source key, the same turn
-//!   and text), tool events on (session, tool_use_id), legacy rows
+//!   on their source row (or, for a row with no source key that has not
+//!   absorbed a source row yet, the same turn and text), tool events on (session, tool_use_id), legacy rows
 //!   on (table, primary key). A second run adds nothing.
 //! - **Cleaned like hooked text.** Every content text value is run through
 //!   the same privacy-tag stripping and secret redaction the hooks apply
@@ -26,6 +26,8 @@
 //!   hashes, project, platform, status, type, tool name, cwd, timestamps;
 //!   see `is_identifier_column`) are left as they are, as the hooks leave
 //!   them, so records stay under their project and a second run matches.
+//!   An identifier an earlier build redacted is restored from the source
+//!   when the row is found again (`repair_identifiers`).
 //! - **All or nothing.** The whole import is one `BEGIN IMMEDIATE`
 //!   transaction.
 
@@ -33,7 +35,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use cmr_core::config::PrivacyConfig;
-use cmr_core::privacy::Redactor;
+use cmr_core::privacy::{has_redaction_marker, Redactor};
 use cmr_storage::import_map::{self, Target};
 use cmr_storage::{observation_content_hash, parse_list, Db, Store};
 use rusqlite::types::Value as SqlValue;
@@ -46,6 +48,11 @@ pub const DB_FILENAME: &str = "claude-mem.db";
 /// Platform used for a placeholder session (an observation whose session
 /// row is missing in the source).
 const ORPHAN_PLATFORM: &str = "claude-mem-import";
+
+/// Key in a stored prompt's `extra` naming the claude-mem row that a prompt
+/// without a source key (cmr's own capture) absorbed on import. Each such
+/// row absorbs at most one source row.
+const ABSORBED_KEY: &str = "claude_mem_source_key";
 
 #[derive(Debug)]
 pub enum ImportError {
@@ -102,6 +109,10 @@ pub struct ImportReport {
     /// Text values of written rows that lost a privacy-tag block or had a
     /// secret redacted on the way in.
     pub redacted: usize,
+    /// Rows of an earlier import whose identifiers (project, platform,
+    /// type, tool name, cwd and the like) an earlier build had redacted,
+    /// restored from the source by this run.
+    pub repaired: usize,
     /// True when nothing was written (a dry run).
     pub dry_run: bool,
 }
@@ -499,12 +510,12 @@ pub fn import(
             let (cleaned, changed) = clean_row(&redactor, raw);
             let row = &cleaned;
             let outcome = match table {
-                "sdk_sessions" => import_session(&db, row, &mut maps),
+                "sdk_sessions" => import_session(&db, row, &mut maps, &mut report),
                 "observations" => import_observation(&db, row, &mut maps, &mut report),
                 "session_summaries" => import_summary(&db, row, &mut maps, &mut report),
                 "user_prompts" => import_prompt(&db, row, &maps, false),
                 "private_prompt_turns" => import_prompt(&db, row, &maps, true),
-                "tool_uses" => import_tool_use(&db, row, &maps),
+                "tool_uses" => import_tool_use(&db, row, &maps, &mut report),
                 _ => unreachable!(),
             }
             .map_err(dst_err)?;
@@ -601,7 +612,47 @@ enum Outcome {
 
 type R = cmr_storage::Result<Outcome>;
 
-fn import_session(db: &Db<'_>, row: &Row, maps: &mut Maps) -> R {
+/// SQL that is true when `col` holds a redaction marker (as
+/// `has_redaction_marker`).
+fn marker_sql(col: &str) -> String {
+    format!("(instr({col}, '<redacted type=''') > 0 OR instr({col}, '&lt;redacted type=') > 0)")
+}
+
+/// Restores identifier columns of a row an earlier import wrote. A build
+/// before identifiers were kept redacted them too, so a custom pattern that
+/// matched a project or platform left `<redacted type='...'/>` there. Only
+/// a stored value that holds a redaction marker is replaced, with the
+/// source's value, and only when the source value holds none: a row cmr
+/// captured itself, or one imported by a later build, is never changed.
+/// Counts the row in `report.repaired` when it changed.
+fn repair_identifiers(
+    db: &Db<'_>,
+    table: &str,
+    id: i64,
+    cols: &[(&str, Option<String>)],
+    report: &mut ImportReport,
+) -> cmr_storage::Result<()> {
+    let mut changed = false;
+    for (col, value) in cols {
+        let Some(v) = value.as_deref().filter(|v| !has_redaction_marker(v)) else {
+            continue;
+        };
+        let n = db.connection().execute(
+            &format!(
+                "UPDATE {table} SET {col} = ?1 WHERE id = ?2 AND {}",
+                marker_sql(col)
+            ),
+            params![v, id],
+        )?;
+        changed |= n > 0;
+    }
+    if changed {
+        report.repaired += 1;
+    }
+    Ok(())
+}
+
+fn import_session(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut ImportReport) -> R {
     let conn = db.connection();
     let Some(content) = text(row, "content_session_id").filter(|s| !s.is_empty()) else {
         return Ok(Outcome::Skipped(
@@ -618,7 +669,37 @@ fn import_session(db: &Db<'_>, row: &Row, maps: &mut Maps) -> R {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some((id, memory)) = existing {
+    // Not found by its natural key: an earlier build may have redacted the
+    // platform. Find the session by its memory session id, which was never
+    // redacted, or by its content session id with a redacted platform.
+    let damaged = if existing.is_some() {
+        None
+    } else {
+        conn.query_row(
+            &format!(
+                "SELECT id, memory_session_id FROM sessions
+                 WHERE memory_session_id = ?1
+                    OR (content_session_id = ?2 AND {})
+                 ORDER BY memory_session_id IS ?1 DESC, id LIMIT 1",
+                marker_sql("platform_source")
+            ),
+            params![src_memory, content],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    };
+    if let Some((id, memory)) = existing.or(damaged) {
+        repair_identifiers(
+            db,
+            "sessions",
+            id,
+            &[
+                ("platform_source", Some(platform.clone())),
+                ("project", text(row, "project")),
+                ("cwd", text(row, "cwd")),
+            ],
+            report,
+        )?;
         maps.session_id.insert(src_id, id);
         maps.content_id.insert(content, id);
         if let Some(m) = src_memory {
@@ -684,7 +765,20 @@ fn our_memory_id(
             |r| r.get(0),
         )
         .optional()?;
-    if exists.is_none() {
+    if exists.is_some() {
+        let id: i64 = conn.query_row(
+            "SELECT id FROM sessions WHERE memory_session_id = ?1",
+            [src_memory],
+            |r| r.get(0),
+        )?;
+        repair_identifiers(
+            db,
+            "sessions",
+            id,
+            &[("project", Some(project.to_string()))],
+            report,
+        )?;
+    } else {
         conn.execute(
             "INSERT INTO sessions (content_session_id, memory_session_id, platform_source, project,
                 status, started_at_epoch, extra)
@@ -727,13 +821,26 @@ fn import_observation(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut Impo
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(id) = existing {
-        maps.observation_id.insert(src_id, id);
-        return Ok(Outcome::Existing);
-    }
     let obs_type = text(row, "type")
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| "discovery".into());
+    if let Some(id) = existing {
+        maps.observation_id.insert(src_id, id);
+        repair_identifiers(
+            db,
+            "observations",
+            id,
+            &[
+                ("project", Some(project)),
+                ("merged_into_project", text(row, "merged_into_project")),
+                ("type", Some(obs_type)),
+                ("generated_by", text(row, "generated_by_model")),
+                ("agent_type", text(row, "agent_type")),
+            ],
+            report,
+        )?;
+        return Ok(Outcome::Existing);
+    }
     let files_read = json_list_col(row, "files_read");
     let files_modified = json_list_col(row, "files_modified");
     conn.execute(
@@ -801,7 +908,17 @@ fn import_summary(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut ImportRe
             |r| r.get(0),
         )
         .optional()?;
-    if existing.is_some() {
+    if let Some(id) = existing {
+        repair_identifiers(
+            db,
+            "summaries",
+            id,
+            &[
+                ("project", Some(project)),
+                ("merged_into_project", text(row, "merged_into_project")),
+            ],
+            report,
+        )?;
         return Ok(Outcome::Existing);
     }
     conn.execute(
@@ -886,21 +1003,39 @@ fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
         },
         text(row, "id").unwrap_or_default()
     );
-    // Already here: this source row (an earlier import), or, for a row
-    // with no source key (cmr's own capture of that session, or an import
-    // made before source keys existed), the same turn with the same text.
-    // A row with a different source key is another claude-mem prompt, even
-    // with the same turn and text ("continue" twice), so it never matches.
+    // Already here: this source row (an earlier import, or a row without a
+    // source key that absorbed it before), or, for a row with no source key
+    // (cmr's own capture of that session, or an import made before source
+    // keys existed) that has absorbed no source row yet, the same turn with
+    // the same text. A row with a different source key is another
+    // claude-mem prompt, even with the same turn and text ("continue"
+    // twice), so it never matches.
+    let absorbed =
+        format!("CASE WHEN json_valid(extra) THEN json_extract(extra, '$.{ABSORBED_KEY}') END");
     let existing: Option<i64> = conn
         .query_row(
-            "SELECT id FROM user_prompts WHERE session_id = ?1
-               AND (source_key = ?2
-                    OR (source_key IS NULL AND prompt_number = ?3
-                        AND prompt_text IS ?4 AND is_private = ?5))
-             LIMIT 1",
+            &format!(
+                "SELECT id FROM user_prompts WHERE session_id = ?1
+                   AND (source_key = ?2 OR (source_key IS NULL AND {absorbed} = ?2))
+                 LIMIT 1"
+            ),
+            params![session, source_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(Outcome::Existing);
+    }
+    let fallback: Option<i64> = conn
+        .query_row(
+            &format!(
+                "SELECT id FROM user_prompts WHERE session_id = ?1
+                   AND source_key IS NULL AND {absorbed} IS NULL
+                   AND prompt_number = ?2 AND prompt_text IS ?3 AND is_private = ?4
+                 ORDER BY id LIMIT 1"
+            ),
             params![
                 session,
-                source_key,
                 number,
                 prompt_text,
                 (private || prompt_text.is_none()) as i64
@@ -908,7 +1043,22 @@ fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
             |r| r.get(0),
         )
         .optional()?;
-    if existing.is_some() {
+    if let Some(id) = fallback {
+        // The row absorbs this source row and no other. Its source_key stays
+        // NULL, so it keeps its place in the one-per-turn rule that cmr's
+        // own capture relies on (`insert_prompt` upserts on it); the
+        // absorbed key is kept in `extra` instead.
+        conn.execute(
+            &format!(
+                "UPDATE user_prompts SET extra = CASE
+                    WHEN json_valid(extra) AND json_type(extra) = 'object'
+                        THEN json_set(extra, '$.{ABSORBED_KEY}', ?2)
+                    WHEN extra IS NULL THEN json_object('{ABSORBED_KEY}', ?2)
+                    ELSE json_object('{ABSORBED_KEY}', ?2, 'extra', extra) END
+                 WHERE id = ?1"
+            ),
+            params![id, source_key],
+        )?;
         return Ok(Outcome::Existing);
     }
     // claude-mem allows several prompts per turn number, so imported rows
@@ -931,7 +1081,7 @@ fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
     Ok(Outcome::Imported)
 }
 
-fn import_tool_use(db: &Db<'_>, row: &Row, maps: &Maps) -> R {
+fn import_tool_use(db: &Db<'_>, row: &Row, maps: &Maps, report: &mut ImportReport) -> R {
     let conn = db.connection();
     let Some(session) = session_for(db, row, maps)? else {
         return Ok(Outcome::Skipped(
@@ -963,11 +1113,27 @@ fn import_tool_use(db: &Db<'_>, row: &Row, maps: &Maps) -> R {
             extra_of(row, columns_of("tool_uses")),
         ],
     )?;
-    Ok(if changed == 1 {
-        Outcome::Imported
-    } else {
-        Outcome::Existing
-    })
+    if changed == 1 {
+        return Ok(Outcome::Imported);
+    }
+    let id: i64 = conn.query_row(
+        "SELECT id FROM tool_events WHERE session_id = ?1 AND tool_use_id = ?2",
+        params![session, tool_use_id],
+        |r| r.get(0),
+    )?;
+    repair_identifiers(
+        db,
+        "tool_events",
+        id,
+        &[
+            ("project", text(row, "project")),
+            ("tool_name", text(row, "tool_name")),
+            ("cwd", text(row, "cwd")),
+            ("agent_type", text(row, "agent_type")),
+        ],
+        report,
+    )?;
+    Ok(Outcome::Existing)
 }
 
 /// claude-mem settings that have a cmr equivalent, as `cmr config set`
