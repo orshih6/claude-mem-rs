@@ -569,8 +569,10 @@ pub enum ProviderError {
   prompt (mode text) and the item. Works with Ollama, llama.cpp `llama-server`,
   LM Studio and vLLM. No key unless `api_key_env` names one.
 - **`claude-cli`**: runs `claude -p --output-format json --model <m>` with the
-  prompt on stdin, no tools and no MCP servers, in a temporary working
-  directory, with `CMR_INTERNAL=1` set. "No tools" is enforced in layers,
+  prompt on stdin, no tools and no MCP servers, in a fresh temporary
+  working directory with a random name and mode 0700, removed when the run
+  ends (success, failure or timeout), with `CMR_INTERNAL=1` set. A worker
+  killed during a run can leave one empty directory behind. "No tools" is enforced in layers,
   as claude-mem does in `src/sdk/hardened-options.ts`, because the prompt
   carries tool output of the observed session and may hold a prompt
   injection: `--tools=` (no built-in tools), `--disallowedTools=` with

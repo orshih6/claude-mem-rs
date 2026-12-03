@@ -250,6 +250,47 @@ async fn claude_cli_stub_success() {
     assert!(stdin.contains("<what_happened>Edit</what_happened>"));
 }
 
+/// The observer runs in a fresh 0700 directory that is gone after the run,
+/// whether the run succeeded, failed or timed out.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_workdir_is_private_and_removed() {
+    let reply =
+        serde_json::to_string(&json!({"type": "result", "is_error": false, "result": GOOD_OBS}))
+            .unwrap();
+    for (body, timeout) in [
+        (
+            format!("cat <<'EOF'\n{reply}\nEOF"),
+            Duration::from_secs(10),
+        ),
+        ("echo boom >&2; exit 1".to_string(), Duration::from_secs(10)),
+        ("sleep 30".to_string(), Duration::from_millis(500)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let record = format!(
+            "pwd -P > \"$(dirname \"$0\")/cwd.txt\"\nstat -f %Lp . 2>/dev/null > \"$(dirname \"$0\")/mode.txt\" || stat -c %a . > \"$(dirname \"$0\")/mode.txt\"\n{body}"
+        );
+        let script = stub_script(dir.path(), &record);
+        let _ = cli(script, timeout).observe(&job()).await;
+        let cwd = std::fs::read_to_string(dir.path().join("cwd.txt")).unwrap();
+        let cwd = std::path::PathBuf::from(cwd.trim());
+        let name = cwd.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("cmr-observer-"), "{cwd:?}");
+        // Not the old predictable cmr-observer-<pid>.
+        assert_ne!(name, format!("cmr-observer-{}", std::process::id()));
+        let mode = std::fs::read_to_string(dir.path().join("mode.txt")).unwrap();
+        assert_eq!(mode.trim(), "700", "mode of {cwd:?}");
+        // Give a killed child a moment; the directory is removed by then.
+        for _ in 0..50 {
+            if !cwd.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!cwd.exists(), "{cwd:?} left behind after {body:?}");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn claude_cli_stub_errors() {

@@ -157,6 +157,19 @@ pub fn observer_args(model: &str, extra_args: &[String]) -> Vec<String> {
     args
 }
 
+/// The observer's private working directory: new, random name, owner only.
+fn observer_workdir() -> Result<tempfile::TempDir, ProviderError> {
+    let mut b = tempfile::Builder::new();
+    b.prefix("cmr-observer-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    b.tempdir()
+        .map_err(|e| ProviderError::Other(format!("observer directory: {e}")))
+}
+
 pub fn find_command(command: &str) -> Option<PathBuf> {
     let p = Path::new(command);
     if p.components().count() > 1 {
@@ -209,11 +222,13 @@ impl TextModel for ClaudeCli {
                 ALLOWED_EXTRA_FLAGS.join(", ")
             )));
         }
-        let workdir = std::env::temp_dir().join(format!("cmr-observer-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&workdir);
+        // A fresh directory with a random name, mode 0700 on Unix, made by
+        // this run (never one another local user created first), and
+        // removed when `workdir` drops: after success, failure or timeout.
+        let workdir = observer_workdir()?;
         let mut child = tokio::process::Command::new(cmd)
             .args(observer_args(&self.model, &self.extra_args))
-            .current_dir(&workdir)
+            .current_dir(workdir.path())
             .env(cmr_core::INTERNAL_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
