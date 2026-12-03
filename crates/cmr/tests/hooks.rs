@@ -156,3 +156,96 @@ fn hooks_are_fast() {
         "{per_hook:?}"
     );
 }
+
+/// Runs a hook and checks the "never block" rule: exit 0, one valid JSON
+/// line (checked by `hook_raw`), well within the deadline.
+fn hook_within_deadline(env: &Env, event: &str, stdin: &str) -> serde_json::Value {
+    let start = std::time::Instant::now();
+    let out = env.hook_raw(event, stdin);
+    let took = start.elapsed();
+    // HOOK_DEADLINE is 10 s; allow for a slow debug build.
+    assert!(
+        took < std::time::Duration::from_secs(12),
+        "{event} took {took:?}"
+    );
+    out
+}
+
+/// A locked database (another process holds the write lock) makes the hook
+/// give up quietly: exit 0, the no-op envelope, within the deadline.
+#[test]
+fn a_locked_database_never_blocks_a_hook() {
+    let env = Env::new("[provider]\nchain = [\"none\"]\n[worker]\nautostart = false\n");
+    let cwd = env.project.display().to_string();
+    let tool = |id: &str| {
+        json!({"session_id": "locked", "cwd": cwd, "tool_name": "Bash",
+               "tool_input": {"command": "ls"}, "tool_response": {}, "tool_use_id": id})
+        .to_string()
+    };
+    env.hook_raw("PostToolUse", &tool("t0")); // creates the database
+    let before = env.count("SELECT COUNT(*) FROM pending_work");
+
+    let lock = env.db();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let prompt = json!({"session_id": "locked", "cwd": cwd, "prompt": "hello"}).to_string();
+    for (event, stdin) in [
+        ("PostToolUse", tool("t1")),
+        ("UserPromptSubmit", prompt.clone()),
+        (
+            "Stop",
+            json!({"session_id": "locked", "cwd": cwd}).to_string(),
+        ),
+    ] {
+        let out = hook_within_deadline(&env, event, &stdin);
+        assert_eq!(out, noop(event), "{event} under a lock");
+    }
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    // Nothing was half-written while the lock was held.
+    assert_eq!(env.count("SELECT COUNT(*) FROM pending_work"), before);
+}
+
+/// A remote worker that accepts the connection and never answers: the hook
+/// still answers within its deadline with the no-op envelope, exit 0.
+#[test]
+fn a_silent_remote_worker_never_blocks_a_hook() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let held = held.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming().flatten() {
+                // Keep the socket open, read nothing, write nothing.
+                held.lock().unwrap().push(s);
+            }
+        });
+    }
+    let mut env = Env::new(&format!(
+        "[provider]\nchain = [\"none\"]\n[worker]\nurl = \"http://127.0.0.1:{port}\"\ntoken_env = \"CMR_SERVER_TOKEN\"\n"
+    ));
+    env.extra_env
+        .push(("CMR_SERVER_TOKEN".into(), "a-token-of-sixteen-chars".into()));
+    let cwd = env.project.display().to_string();
+    for (event, stdin) in [
+        (
+            "SessionStart",
+            json!({"session_id": "r", "cwd": cwd, "source": "startup"}).to_string(),
+        ),
+        (
+            "PostToolUse",
+            json!({"session_id": "r", "cwd": cwd, "tool_name": "Bash",
+                   "tool_input": {"command": "ls"}, "tool_response": {}, "tool_use_id": "t1"})
+            .to_string(),
+        ),
+    ] {
+        let out = hook_within_deadline(&env, event, &stdin);
+        assert_eq!(out, noop(event), "{event} against a silent server");
+    }
+    assert!(
+        !held.lock().unwrap().is_empty(),
+        "the hook never connected to the stub"
+    );
+    // The laptop stored nothing of its own.
+    assert!(!env.data.join("memory.db").exists());
+}
