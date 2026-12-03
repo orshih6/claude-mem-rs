@@ -181,7 +181,7 @@ pub(crate) fn json_list(items: &[String]) -> String {
 /// Reads a JSON array column. A value that is not a JSON array of strings is
 /// read as a single item, like claude-mem's `parseFileList`
 /// (`src/services/sqlite/observations/files.ts`).
-pub(crate) fn parse_list(value: Option<String>) -> Vec<String> {
+pub fn parse_list(value: Option<String>) -> Vec<String> {
     let Some(value) = value else {
         return Vec::new();
     };

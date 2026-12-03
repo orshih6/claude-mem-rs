@@ -335,6 +335,7 @@ dependencies = [
  "clap",
  "cmr-core",
  "cmr-hooks",
+ "cmr-import",
  "cmr-mcp",
  "cmr-providers",
  "cmr-search",
@@ -371,6 +372,18 @@ dependencies = [
  "cmr-storage",
  "serde",
  "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "cmr-import"
+version = "0.1.0"
+dependencies = [
+ "cmr-storage",
+ "hex",
+ "rusqlite",
+ "serde_json",
+ "sha2",
  "tempfile",
 ]
 
@@ -434,6 +447,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cmr-viewer"
+version = "0.1.0"
+dependencies = [
+ "cmr-search",
+ "cmr-storage",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cmr-worker"
 version = "0.1.0"
 dependencies = [
@@ -441,9 +464,12 @@ dependencies = [
  "axum",
  "cmr-core",
  "cmr-hooks",
+ "cmr-mcp",
  "cmr-providers",
  "cmr-search",
  "cmr-storage",
+ "cmr-viewer",
+ "futures-util",
  "serde",
  "serde_json",
  "tempfile",

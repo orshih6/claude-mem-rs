@@ -131,7 +131,13 @@ impl Db<'_> {
         })
     }
 
-    fn index_observation_files(&self, id: i64, read: &[String], modified: &[String]) -> Result<()> {
+    /// Adds the observation's paths to the file index (`observation_files`).
+    pub fn index_observation_files(
+        &self,
+        id: i64,
+        read: &[String],
+        modified: &[String],
+    ) -> Result<()> {
         let mut stmt = self.conn.prepare_cached(
             "INSERT OR IGNORE INTO observation_files (path, observation_id, kind) VALUES (?1, ?2, ?3)",
         )?;

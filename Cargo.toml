@@ -17,6 +17,8 @@ cmr-hooks = { path = "crates/cmr-hooks" }
 cmr-worker = { path = "crates/cmr-worker" }
 cmr-search = { path = "crates/cmr-search" }
 cmr-mcp = { path = "crates/cmr-mcp" }
+cmr-import = { path = "crates/cmr-import" }
+cmr-viewer = { path = "crates/cmr-viewer" }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,6 +36,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json"] }
 async-trait = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
 toml_edit = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

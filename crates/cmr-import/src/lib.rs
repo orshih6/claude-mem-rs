@@ -1,0 +1,882 @@
+//! Imports a claude-mem database into a cmr store.
+//!
+//! - **Read-only on the source.** A rollback-journal database is opened
+//!   read-only. A WAL database (claude-mem's normal mode) is copied, with
+//!   its `-wal` file, to a temporary directory and the copy is read,
+//!   because SQLite creates `-wal` and `-shm` files next to a WAL database
+//!   even for a read-only reader. Nothing is ever written next to the
+//!   source.
+//! - **Driven by the import map** (`cmr_storage::import_map`): typed tables
+//!   go to our tables with their mapped columns, every other column of the
+//!   row is kept as JSON in the row's `extra` column (with the source row's
+//!   `id`), legacy tables are kept verbatim in `legacy_rows`, derived tables
+//!   (`observation_files`, FTS) are rebuilt.
+//! - **Safe to run twice.** Each row is matched on its natural key before it
+//!   is inserted: sessions on (platform, content session id), observations
+//!   on (session, content hash), summaries on (session, time, turn), prompts
+//!   on (session, turn), tool events on (session, tool_use_id), legacy rows
+//!   on (table, primary key). A second run adds nothing.
+//! - **All or nothing.** The whole import is one transaction.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use cmr_storage::import_map::{self, Target};
+use cmr_storage::{observation_content_hash, parse_list, Db, Store};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
+use serde_json::{json, Map, Value};
+
+/// claude-mem's database file name inside its data directory.
+pub const DB_FILENAME: &str = "claude-mem.db";
+
+/// Platform used for a placeholder session (an observation whose session
+/// row is missing in the source).
+const ORPHAN_PLATFORM: &str = "claude-mem-import";
+
+#[derive(Debug)]
+pub enum ImportError {
+    NotFound(PathBuf),
+    NotClaudeMem(String),
+    Source(String),
+    Target(String),
+}
+
+impl std::fmt::Display for ImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ImportError::NotFound(p) => write!(f, "no claude-mem database at {}", p.display()),
+            ImportError::NotClaudeMem(m) => write!(f, "not a claude-mem database: {m}"),
+            ImportError::Source(m) => write!(f, "reading the source: {m}"),
+            ImportError::Target(m) => write!(f, "writing the store: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for ImportError {}
+
+fn src_err(e: impl std::fmt::Display) -> ImportError {
+    ImportError::Source(e.to_string())
+}
+
+fn dst_err(e: impl std::fmt::Display) -> ImportError {
+    ImportError::Target(e.to_string())
+}
+
+/// Counts for one source table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableCount {
+    /// Rows written by this run.
+    pub imported: usize,
+    /// Rows that were already in the store (an earlier import, or the same
+    /// record captured by cmr itself).
+    pub existing: usize,
+    /// Rows that could not be placed (the reason is in `ImportReport::notes`).
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    pub source: PathBuf,
+    /// claude-mem's schema version, from its `schema_versions` table.
+    pub source_schema: Option<i64>,
+    /// Per source table, in import order.
+    pub tables: BTreeMap<String, TableCount>,
+    /// Placeholder sessions made for observations whose session row was
+    /// missing in the source.
+    pub placeholder_sessions: usize,
+    pub notes: Vec<String>,
+    /// True when nothing was written (a dry run).
+    pub dry_run: bool,
+}
+
+impl ImportReport {
+    pub fn imported_total(&self) -> usize {
+        self.tables.values().map(|c| c.imported).sum()
+    }
+}
+
+/// Finds the database: a file is used as it is; a directory must hold
+/// `claude-mem.db`.
+pub fn resolve_source(path: &Path) -> Result<PathBuf, ImportError> {
+    let p = if path.is_dir() {
+        path.join(DB_FILENAME)
+    } else {
+        path.to_path_buf()
+    };
+    if p.is_file() {
+        Ok(p)
+    } else {
+        Err(ImportError::NotFound(p))
+    }
+}
+
+/// A read-only handle on the source. Holds the temporary copy, if one was
+/// needed, for as long as it is read.
+struct Source {
+    conn: Connection,
+    _copy: Option<TempDir>,
+}
+
+/// A small temporary directory removed on drop (no extra crate).
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_update(None, "query_only", true)?;
+    // Fails here, not later, when the file cannot be read this way.
+    conn.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })?;
+    Ok(conn)
+}
+
+/// True when the file is a WAL database (header bytes 18 and 19 are 2).
+/// SQLite creates `-wal` and `-shm` files next to a WAL database even for a
+/// read-only reader, so such a source is read from a copy.
+fn is_wal(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 20];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .map(|_| head[18] == 2 || head[19] == 2)
+        .unwrap_or(false)
+}
+
+fn open_source(path: &Path) -> Result<Source, ImportError> {
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    if !is_wal(path) && !wal.exists() {
+        if let Ok(conn) = open_ro(path) {
+            return Ok(Source { conn, _copy: None });
+        }
+    }
+    // Copy the database (and its WAL, if any) and read the copy.
+    let dir = std::env::temp_dir().join(format!(
+        "cmr-import-{}-{}",
+        std::process::id(),
+        cmr_storage::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).map_err(src_err)?;
+    let guard = TempDir(dir.clone());
+    let copy = dir.join(DB_FILENAME);
+    std::fs::copy(path, &copy).map_err(src_err)?;
+    if wal.is_file() {
+        std::fs::copy(&wal, dir.join(format!("{DB_FILENAME}-wal"))).map_err(src_err)?;
+    }
+    let conn = Connection::open(&copy).map_err(src_err)?;
+    conn.pragma_update(None, "query_only", true)
+        .map_err(src_err)?;
+    Ok(Source {
+        conn,
+        _copy: Some(guard),
+    })
+}
+
+type Row = BTreeMap<String, SqlValue>;
+
+fn read_rows(conn: &Connection, table: &str) -> Result<Vec<Row>, ImportError> {
+    let mut stmt = conn
+        .prepare(&format!("SELECT * FROM \"{table}\""))
+        .map_err(src_err)?;
+    let names: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
+    let rows = stmt
+        .query_map([], |r| {
+            let mut row = Row::new();
+            for (i, n) in names.iter().enumerate() {
+                row.insert(n.clone(), r.get::<_, SqlValue>(i)?);
+            }
+            Ok(row)
+        })
+        .map_err(src_err)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(src_err)
+}
+
+fn tables(conn: &Connection) -> Result<Vec<String>, ImportError> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .map_err(src_err)?;
+    let rows = stmt.query_map([], |r| r.get(0)).map_err(src_err)?;
+    rows.collect::<Result<Vec<String>, _>>().map_err(src_err)
+}
+
+fn primary_key(conn: &Connection, table: &str) -> Result<Vec<String>, ImportError> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT name FROM pragma_table_info('{table}') WHERE pk > 0 ORDER BY pk"
+        ))
+        .map_err(src_err)?;
+    let rows = stmt.query_map([], |r| r.get(0)).map_err(src_err)?;
+    rows.collect::<Result<Vec<String>, _>>().map_err(src_err)
+}
+
+fn to_json(v: &SqlValue) -> Value {
+    match v {
+        SqlValue::Null => Value::Null,
+        SqlValue::Integer(i) => json!(i),
+        SqlValue::Real(f) => json!(f),
+        SqlValue::Text(s) => json!(s),
+        SqlValue::Blob(b) => {
+            json!({ "hex": b.iter().map(|x| format!("{x:02x}")).collect::<String>() })
+        }
+    }
+}
+
+fn text(row: &Row, col: &str) -> Option<String> {
+    match row.get(col)? {
+        SqlValue::Text(s) => Some(s.clone()),
+        SqlValue::Integer(i) => Some(i.to_string()),
+        SqlValue::Real(f) => Some(f.to_string()),
+        _ => None,
+    }
+}
+
+fn int(row: &Row, col: &str) -> Option<i64> {
+    match row.get(col)? {
+        SqlValue::Integer(i) => Some(*i),
+        SqlValue::Real(f) => Some(*f as i64),
+        SqlValue::Text(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The row's columns the map does not copy, as a JSON object for `extra`.
+/// The source `id` is kept as `claude_mem_id`; nulls are left out.
+fn extra_of(row: &Row, mapped: &[(&str, &str)]) -> Option<String> {
+    let mut m = Map::new();
+    m.insert("source".into(), json!("claude-mem"));
+    for (k, v) in row {
+        if mapped.iter().any(|(from, _)| from == k) || matches!(v, SqlValue::Null) {
+            continue;
+        }
+        let key = if k == "id" {
+            "claude_mem_id"
+        } else {
+            k.as_str()
+        };
+        m.insert(key.to_string(), to_json(v));
+    }
+    Some(Value::Object(m).to_string())
+}
+
+fn columns_of(table: &str) -> &'static [(&'static str, &'static str)] {
+    match import_map::classify(table) {
+        Target::Typed { columns, .. } => columns,
+        _ => &[],
+    }
+}
+
+fn json_list_col(row: &Row, col: &str) -> String {
+    let items = parse_list(text(row, col));
+    serde_json::to_string(&items).unwrap_or_else(|_| "[]".into())
+}
+
+/// State carried between tables: source ids to ours.
+#[derive(Default)]
+struct Maps {
+    /// claude-mem sdk_sessions.id -> our sessions.id
+    session_id: HashMap<i64, i64>,
+    /// claude-mem memory_session_id -> ours (differs when the session was
+    /// already in the store under another memory id).
+    memory_id: HashMap<String, String>,
+    /// claude-mem content_session_id -> our sessions.id
+    content_id: HashMap<String, i64>,
+    /// claude-mem observations.id -> ours
+    observation_id: HashMap<i64, i64>,
+}
+
+pub struct Options {
+    /// Roll back at the end instead of committing.
+    pub dry_run: bool,
+}
+
+/// Imports the claude-mem database at `source` (a file, or a data directory
+/// holding `claude-mem.db`) into `store`.
+pub fn import(
+    store: &mut Store,
+    source: &Path,
+    opts: &Options,
+) -> Result<ImportReport, ImportError> {
+    let path = resolve_source(source)?;
+    let src = open_source(&path)?;
+    let src_tables = tables(&src.conn)?;
+    for needed in ["sdk_sessions", "observations"] {
+        if !src_tables.iter().any(|t| t == needed) {
+            return Err(ImportError::NotClaudeMem(format!("no {needed} table")));
+        }
+    }
+    let mut report = ImportReport {
+        source: path.clone(),
+        dry_run: opts.dry_run,
+        ..Default::default()
+    };
+    if src_tables.iter().any(|t| t == "schema_versions") {
+        report.source_schema = src
+            .conn
+            .query_row("SELECT MAX(version) FROM schema_versions", [], |r| r.get(0))
+            .optional()
+            .map_err(src_err)?
+            .flatten();
+    }
+
+    let conn = store.connection();
+    let tx = conn.unchecked_transaction().map_err(dst_err)?;
+    let db = Db::new(&tx);
+    let mut maps = Maps::default();
+
+    // Typed tables, in dependency order.
+    let order = [
+        "sdk_sessions",
+        "observations",
+        "session_summaries",
+        "user_prompts",
+        "private_prompt_turns",
+        "tool_uses",
+    ];
+    for table in order {
+        if !src_tables.iter().any(|t| t == table) {
+            continue;
+        }
+        let rows = read_rows(&src.conn, table)?;
+        let mut count = TableCount::default();
+        for row in &rows {
+            let outcome = match table {
+                "sdk_sessions" => import_session(&db, row, &mut maps),
+                "observations" => import_observation(&db, row, &mut maps, &mut report),
+                "session_summaries" => import_summary(&db, row, &mut maps, &mut report),
+                "user_prompts" => import_prompt(&db, row, &maps, false),
+                "private_prompt_turns" => import_prompt(&db, row, &maps, true),
+                "tool_uses" => import_tool_use(&db, row, &maps),
+                _ => unreachable!(),
+            }
+            .map_err(dst_err)?;
+            match outcome {
+                Outcome::Imported => count.imported += 1,
+                Outcome::Existing => count.existing += 1,
+                Outcome::Skipped(why) => {
+                    count.skipped += 1;
+                    report.notes.push(format!("{table}: {why}"));
+                }
+            }
+        }
+        report.tables.insert(table.to_string(), count);
+    }
+
+    // Legacy tables: kept verbatim.
+    for table in &src_tables {
+        if import_map::classify(table) != Target::Legacy {
+            continue;
+        }
+        if !import_map::is_known(table) {
+            report.notes.push(format!(
+                "{table}: unknown to this build, kept as legacy rows"
+            ));
+        }
+        let pk = primary_key(&src.conn, table)?;
+        let rows = read_rows(&src.conn, table)?;
+        let mut count = TableCount::default();
+        for row in &rows {
+            let key = if pk.is_empty() {
+                // No declared key: the row's content is its key.
+                let all: Vec<Value> = row.values().map(to_json).collect();
+                Value::Array(all).to_string()
+            } else {
+                let parts: Vec<String> = pk
+                    .iter()
+                    .map(|c| row.get(c).map(to_json).unwrap_or(Value::Null).to_string())
+                    .collect();
+                parts.join("|")
+            };
+            let existed: bool = tx
+                .query_row(
+                    "SELECT 1 FROM legacy_rows WHERE source_table = ?1 AND source_key = ?2",
+                    params![table, key],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(dst_err)?
+                .unwrap_or(false);
+            let data: Map<String, Value> =
+                row.iter().map(|(k, v)| (k.clone(), to_json(v))).collect();
+            db.put_legacy_row(table, &key, &Value::Object(data))
+                .map_err(dst_err)?;
+            if existed {
+                count.existing += 1;
+            } else {
+                count.imported += 1;
+            }
+        }
+        if !rows.is_empty() {
+            report.tables.insert(table.clone(), count);
+        }
+    }
+
+    // The FTS indexes follow the rows through their triggers; check them.
+    db.fts_integrity_check().map_err(dst_err)?;
+    let summary = json!({
+        "source": path.display().to_string(),
+        "source_schema": report.source_schema,
+        "at_epoch": cmr_storage::now_ms(),
+        "imported": report.imported_total(),
+    });
+    db.kv_set("import.claude-mem.last", &summary.to_string())
+        .map_err(dst_err)?;
+    if opts.dry_run {
+        tx.rollback().map_err(dst_err)?;
+    } else {
+        tx.commit().map_err(dst_err)?;
+    }
+    Ok(report)
+}
+
+enum Outcome {
+    Imported,
+    Existing,
+    Skipped(String),
+}
+
+type R = cmr_storage::Result<Outcome>;
+
+fn import_session(db: &Db<'_>, row: &Row, maps: &mut Maps) -> R {
+    let conn = db.connection();
+    let Some(content) = text(row, "content_session_id").filter(|s| !s.is_empty()) else {
+        return Ok(Outcome::Skipped(
+            "a session without content_session_id".into(),
+        ));
+    };
+    let platform = text(row, "platform_source").unwrap_or_else(|| "claude".into());
+    let src_id = int(row, "id").unwrap_or(-1);
+    let src_memory = text(row, "memory_session_id");
+    let existing: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, memory_session_id FROM sessions WHERE platform_source = ?1 AND content_session_id = ?2",
+            params![platform, content],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((id, memory)) = existing {
+        maps.session_id.insert(src_id, id);
+        maps.content_id.insert(content, id);
+        if let Some(m) = src_memory {
+            maps.memory_id.insert(m, memory);
+        }
+        return Ok(Outcome::Existing);
+    }
+    // claude-mem leaves memory_session_id empty until its observer starts;
+    // ours is required, so derive a stable one.
+    let memory = src_memory
+        .clone()
+        .unwrap_or_else(|| format!("cm-{platform}-{content}"));
+    let mapped = columns_of("sdk_sessions");
+    let status = text(row, "status")
+        .filter(|s| matches!(s.as_str(), "active" | "completed" | "failed"))
+        .unwrap_or_else(|| "completed".into());
+    conn.execute(
+        "INSERT INTO sessions (content_session_id, memory_session_id, platform_source, project, cwd,
+            user_prompt, custom_title, status, prompt_counter, started_at_epoch, completed_at_epoch, extra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            content,
+            memory,
+            platform,
+            text(row, "project").unwrap_or_else(|| "unknown".into()),
+            text(row, "cwd"),
+            text(row, "user_prompt"),
+            text(row, "custom_title"),
+            status,
+            int(row, "prompt_counter").unwrap_or(0),
+            int(row, "started_at_epoch").unwrap_or(0),
+            int(row, "completed_at_epoch"),
+            extra_of(row, mapped),
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    maps.session_id.insert(src_id, id);
+    maps.content_id.insert(content, id);
+    if let Some(m) = src_memory {
+        maps.memory_id.insert(m.clone(), m);
+    }
+    Ok(Outcome::Imported)
+}
+
+/// Our memory session id for a claude-mem one. A memory id with no session
+/// in the source gets a placeholder session, so the record is not lost.
+fn our_memory_id(
+    db: &Db<'_>,
+    src_memory: &str,
+    project: &str,
+    created: i64,
+    maps: &mut Maps,
+    report: &mut ImportReport,
+) -> cmr_storage::Result<String> {
+    if let Some(m) = maps.memory_id.get(src_memory) {
+        return Ok(m.clone());
+    }
+    let conn = db.connection();
+    let exists: Option<String> = conn
+        .query_row(
+            "SELECT memory_session_id FROM sessions WHERE memory_session_id = ?1",
+            [src_memory],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        conn.execute(
+            "INSERT INTO sessions (content_session_id, memory_session_id, platform_source, project,
+                status, started_at_epoch, extra)
+             VALUES (?1, ?1, ?2, ?3, 'completed', ?4, ?5)",
+            params![
+                src_memory,
+                ORPHAN_PLATFORM,
+                project,
+                created,
+                json!({"source": "claude-mem", "placeholder": true}).to_string()
+            ],
+        )?;
+        report.placeholder_sessions += 1;
+    }
+    maps.memory_id
+        .insert(src_memory.to_string(), src_memory.to_string());
+    Ok(src_memory.to_string())
+}
+
+fn import_observation(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut ImportReport) -> R {
+    let conn = db.connection();
+    let Some(src_memory) = text(row, "memory_session_id") else {
+        return Ok(Outcome::Skipped("an observation without a session".into()));
+    };
+    let project = text(row, "project").unwrap_or_else(|| "unknown".into());
+    let created = int(row, "created_at_epoch").unwrap_or(0);
+    let memory = our_memory_id(db, &src_memory, &project, created, maps, report)?;
+    let title = text(row, "title");
+    let narrative = text(row, "narrative");
+    let hash = text(row, "content_hash")
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| {
+            observation_content_hash(&memory, title.as_deref(), narrative.as_deref())
+        });
+    let src_id = int(row, "id").unwrap_or(-1);
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM observations WHERE memory_session_id = ?1 AND content_hash = ?2",
+            params![memory, hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        maps.observation_id.insert(src_id, id);
+        return Ok(Outcome::Existing);
+    }
+    let obs_type = text(row, "type")
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "discovery".into());
+    let files_read = json_list_col(row, "files_read");
+    let files_modified = json_list_col(row, "files_modified");
+    conn.execute(
+        "INSERT INTO observations (memory_session_id, project, merged_into_project, type, title, subtitle,
+            narrative, text, facts, concepts, files_read, files_modified, prompt_number, discovery_tokens,
+            content_hash, generated_by, agent_type, agent_id, metadata, occurrence_count, relevance_count,
+            created_at_epoch, extra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+        params_from_iter([
+            SqlValue::Text(memory),
+            SqlValue::Text(project),
+            opt(text(row, "merged_into_project")),
+            SqlValue::Text(obs_type),
+            opt(title),
+            opt(text(row, "subtitle")),
+            opt(narrative),
+            opt(text(row, "text")),
+            SqlValue::Text(json_list_col(row, "facts")),
+            SqlValue::Text(json_list_col(row, "concepts")),
+            SqlValue::Text(files_read.clone()),
+            SqlValue::Text(files_modified.clone()),
+            opt_i(int(row, "prompt_number")),
+            SqlValue::Integer(int(row, "discovery_tokens").unwrap_or(0)),
+            SqlValue::Text(hash),
+            opt(text(row, "generated_by_model")),
+            opt(text(row, "agent_type")),
+            opt(text(row, "agent_id")),
+            opt(text(row, "metadata").filter(|m| serde_json::from_str::<Value>(m).is_ok())),
+            SqlValue::Integer(int(row, "occurrence_count").unwrap_or(1).max(1)),
+            SqlValue::Integer(int(row, "relevance_count").unwrap_or(0)),
+            SqlValue::Integer(created),
+            opt(extra_of(row, columns_of("observations"))),
+        ]),
+    )?;
+    let id = conn.last_insert_rowid();
+    maps.observation_id.insert(src_id, id);
+    let read: Vec<String> = serde_json::from_str(&files_read).unwrap_or_default();
+    let modified: Vec<String> = serde_json::from_str(&files_modified).unwrap_or_default();
+    db.index_observation_files(id, &read, &modified)?;
+    Ok(Outcome::Imported)
+}
+
+fn opt(v: Option<String>) -> SqlValue {
+    v.map(SqlValue::Text).unwrap_or(SqlValue::Null)
+}
+
+fn opt_i(v: Option<i64>) -> SqlValue {
+    v.map(SqlValue::Integer).unwrap_or(SqlValue::Null)
+}
+
+fn import_summary(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut ImportReport) -> R {
+    let conn = db.connection();
+    let Some(src_memory) = text(row, "memory_session_id") else {
+        return Ok(Outcome::Skipped("a summary without a session".into()));
+    };
+    let project = text(row, "project").unwrap_or_else(|| "unknown".into());
+    let created = int(row, "created_at_epoch").unwrap_or(0);
+    let memory = our_memory_id(db, &src_memory, &project, created, maps, report)?;
+    let prompt_number = int(row, "prompt_number");
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM summaries WHERE memory_session_id = ?1 AND created_at_epoch = ?2
+               AND COALESCE(prompt_number, -1) = COALESCE(?3, -1)",
+            params![memory, created, prompt_number],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(Outcome::Existing);
+    }
+    conn.execute(
+        "INSERT INTO summaries (memory_session_id, project, merged_into_project, request, investigated,
+            learned, completed, next_steps, notes, files_read, files_edited, prompt_number,
+            discovery_tokens, created_at_epoch, extra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            memory,
+            project,
+            text(row, "merged_into_project"),
+            text(row, "request"),
+            text(row, "investigated"),
+            text(row, "learned"),
+            text(row, "completed"),
+            text(row, "next_steps"),
+            text(row, "notes"),
+            json_list_col(row, "files_read"),
+            json_list_col(row, "files_edited"),
+            prompt_number,
+            int(row, "discovery_tokens").unwrap_or(0),
+            created,
+            extra_of(row, columns_of("session_summaries")),
+        ],
+    )?;
+    Ok(Outcome::Imported)
+}
+
+/// Our session for a prompt or tool use: by claude-mem's session row id,
+/// else by its content session id.
+fn session_for(db: &Db<'_>, row: &Row, maps: &Maps) -> cmr_storage::Result<Option<i64>> {
+    if let Some(id) = int(row, "session_db_id").and_then(|s| maps.session_id.get(&s)) {
+        return Ok(Some(*id));
+    }
+    if let Some(content) = text(row, "content_session_id") {
+        if let Some(id) = maps.content_id.get(&content) {
+            return Ok(Some(*id));
+        }
+        return Ok(db
+            .connection()
+            .query_row(
+                "SELECT id FROM sessions WHERE content_session_id = ?1 ORDER BY id LIMIT 1",
+                [content],
+                |r| r.get(0),
+            )
+            .optional()?);
+    }
+    Ok(None)
+}
+
+fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
+    let conn = db.connection();
+    let Some(session) = session_for(db, row, maps)? else {
+        return Ok(Outcome::Skipped(
+            "a prompt whose session is not in the source".into(),
+        ));
+    };
+    let Some(number) = int(row, "prompt_number") else {
+        return Ok(Outcome::Skipped("a prompt without a turn number".into()));
+    };
+    let content: String = conn.query_row(
+        "SELECT content_session_id FROM sessions WHERE id = ?1",
+        [session],
+        |r| r.get(0),
+    )?;
+    let table = if private {
+        "private_prompt_turns"
+    } else {
+        "user_prompts"
+    };
+    let prompt_text = if private {
+        None
+    } else {
+        text(row, "prompt_text").filter(|t| !t.is_empty())
+    };
+    let changed = conn.execute(
+        "INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text,
+            is_private, created_at_epoch, extra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (session_id, prompt_number) DO NOTHING",
+        params![
+            session,
+            content,
+            number,
+            prompt_text,
+            (private || prompt_text.is_none()) as i64,
+            int(row, "created_at_epoch").unwrap_or(0),
+            extra_of(row, columns_of(table)),
+        ],
+    )?;
+    Ok(if changed == 1 {
+        Outcome::Imported
+    } else {
+        Outcome::Existing
+    })
+}
+
+fn import_tool_use(db: &Db<'_>, row: &Row, maps: &Maps) -> R {
+    let conn = db.connection();
+    let Some(session) = session_for(db, row, maps)? else {
+        return Ok(Outcome::Skipped(
+            "a tool use whose session is not in the source".into(),
+        ));
+    };
+    let Some(tool_use_id) = text(row, "tool_use_id").filter(|t| !t.is_empty()) else {
+        return Ok(Outcome::Skipped("a tool use without tool_use_id".into()));
+    };
+    let observation = int(row, "observation_id").and_then(|o| maps.observation_id.get(&o).copied());
+    let changed = conn.execute(
+        "INSERT INTO tool_events (session_id, project, tool_use_id, tool_name, tool_input, tool_response,
+            cwd, prompt_number, agent_type, agent_id, observation_id, created_at_epoch, extra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT (session_id, tool_use_id) DO NOTHING",
+        params![
+            session,
+            text(row, "project").unwrap_or_else(|| "unknown".into()),
+            tool_use_id,
+            text(row, "tool_name").unwrap_or_else(|| "unknown".into()),
+            text(row, "tool_input"),
+            text(row, "tool_response"),
+            text(row, "cwd"),
+            int(row, "prompt_number"),
+            text(row, "agent_type"),
+            text(row, "agent_id"),
+            observation,
+            int(row, "created_at_epoch").unwrap_or(0),
+            extra_of(row, columns_of("tool_uses")),
+        ],
+    )?;
+    Ok(if changed == 1 {
+        Outcome::Imported
+    } else {
+        Outcome::Existing
+    })
+}
+
+/// claude-mem settings that have a cmr equivalent, as `cmr config set`
+/// commands, for the values that differ from cmr's defaults. Read from
+/// `settings.json` in claude-mem's data directory; nothing is written.
+pub fn settings_suggestions(data_dir: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(data_dir.join("settings.json")) else {
+        return Vec::new();
+    };
+    let Ok(Value::Object(s)) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let get = |k: &str| -> Option<String> {
+        match s.get(k)? {
+            Value::String(v) => Some(v.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            Value::Bool(b) => Some(b.to_string()),
+            _ => None,
+        }
+    };
+    let list = |v: &str| -> String {
+        let items: Vec<String> = v
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(|x| format!("{x:?}"))
+            .collect();
+        format!("[{}]", items.join(", "))
+    };
+    // (claude-mem key, cmr key, cmr default, is a list)
+    const MAP: &[(&str, &str, &str, bool)] = &[
+        (
+            "CLAUDE_MEM_SKIP_TOOLS",
+            "capture.skip_tools",
+            "ListMcpResourcesTool,SlashCommand,Skill,TodoWrite,AskUserQuestion",
+            true,
+        ),
+        (
+            "CLAUDE_MEM_EXCLUDED_PROJECTS",
+            "capture.excluded_projects",
+            "",
+            true,
+        ),
+        ("CLAUDE_MEM_MODE", "capture.mode", "code", false),
+        (
+            "CLAUDE_MEM_CONTEXT_OBSERVATIONS",
+            "context.observations",
+            "50",
+            false,
+        ),
+        (
+            "CLAUDE_MEM_CONTEXT_FULL_COUNT",
+            "context.full_count",
+            "0",
+            false,
+        ),
+        (
+            "CLAUDE_MEM_CONTEXT_SESSION_COUNT",
+            "context.sessions",
+            "10",
+            false,
+        ),
+        (
+            "CLAUDE_MEM_SKIP_SUBAGENT_OBSERVATIONS",
+            "capture.skip_subagents",
+            "false",
+            false,
+        ),
+    ];
+    let mut out = Vec::new();
+    for (from, to, default, is_list) in MAP {
+        let Some(v) = get(from) else { continue };
+        let normalized = |x: &str| {
+            let mut parts: Vec<&str> = x
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            parts.sort();
+            parts.join(",")
+        };
+        let same = if *is_list {
+            normalized(&v) == normalized(default)
+        } else {
+            v == *default
+        };
+        if same || v.is_empty() && !*is_list {
+            continue;
+        }
+        let value = if *is_list {
+            list(&v)
+        } else if v.parse::<f64>().is_ok() || v == "true" || v == "false" {
+            v.clone()
+        } else {
+            format!("{v:?}")
+        };
+        out.push(format!("cmr config set {to} '{value}'"));
+    }
+    out
+}

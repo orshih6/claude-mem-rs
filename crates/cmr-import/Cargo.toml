@@ -1,0 +1,20 @@
+[package]
+name = "cmr-import"
+description = "Imports a claude-mem database into cmr: read-only on the source, safe to run twice."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cmr-storage.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

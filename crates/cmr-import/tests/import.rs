@@ -1,0 +1,260 @@
+//! The importer against a database built by claude-mem's own code
+//! (`tests/fixtures/claude-mem-v77-seeded.sql`, made by
+//! `scripts/fixtures/make-claude-mem-fixture.sh`).
+
+use std::path::{Path, PathBuf};
+
+use cmr_import::{import, settings_suggestions, Options};
+use cmr_storage::{ExtraTable, ProjectScope, Store};
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+
+const SEEDED: &str = include_str!("fixtures/claude-mem-v77-seeded.sql");
+
+/// A claude-mem data directory with the seeded database.
+fn claude_mem_dir(root: &Path) -> PathBuf {
+    let dir = root.join("claude-mem-data");
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = Connection::open(dir.join("claude-mem.db")).unwrap();
+    conn.execute_batch(SEEDED).unwrap();
+    drop(conn);
+    dir
+}
+
+/// Hashes of every file in a directory, to prove the source is untouched.
+fn snapshot(dir: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            let bytes = std::fs::read(e.path()).unwrap();
+            (
+                e.file_name().to_string_lossy().to_string(),
+                hex::encode(Sha256::digest(&bytes)),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn count(store: &Store, sql: &str) -> i64 {
+    store.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+#[test]
+fn imports_everything_once_and_never_touches_the_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    let before = snapshot(&src);
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+
+    let r = import(&mut store, &src, &Options { dry_run: false }).unwrap();
+    assert_eq!(r.source_schema, Some(77));
+    assert_eq!(r.tables["sdk_sessions"].imported, 2);
+    assert_eq!(r.tables["observations"].imported, 4);
+    assert_eq!(r.tables["session_summaries"].imported, 1);
+    assert_eq!(r.tables["user_prompts"].imported, 3);
+    assert_eq!(r.tables["private_prompt_turns"].imported, 1);
+    assert_eq!(r.tables["tool_uses"].imported, 1);
+    assert_eq!(r.tables["pending_messages"].imported, 1);
+    assert_eq!(r.placeholder_sessions, 0);
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    assert_eq!(snapshot(&src), before, "the source changed");
+
+    // Rows and their content.
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM sessions"), 2);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM observations"), 4);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM summaries"), 1);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM user_prompts"), 4);
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM user_prompts WHERE is_private = 1 AND prompt_text IS NULL AND prompt_number = 2"),
+        1
+    );
+    let db = store.db();
+    let shop = ProjectScope::one("shop");
+    let obs = db.recent_observations(&shop, &[], 10, None).unwrap();
+    assert_eq!(obs.len(), 3);
+    let fix = obs
+        .iter()
+        .find(|o| o.title.as_deref() == Some("Raised the session cookie max-age to one hour"))
+        .unwrap();
+    assert_eq!(fix.obs_type, "bugfix");
+    assert_eq!(fix.files_modified, vec!["src/login.rs".to_string()]);
+    assert_eq!(fix.concepts, vec!["problem-solution".to_string()]);
+    assert_eq!(fix.generated_by.as_deref(), Some("claude-haiku"));
+    assert_eq!(fix.discovery_tokens, 800);
+    assert_eq!(fix.memory_session_id, "mem-session-a");
+    // Unmapped columns are kept in `extra`, with the source id.
+    let extra = db.extra(ExtraTable::Observations, fix.id).unwrap().unwrap();
+    assert_eq!(extra["source"], "claude-mem");
+    assert!(extra["claude_mem_id"].is_i64());
+    assert!(extra["created_at"].is_string());
+    // The file index is rebuilt.
+    assert_eq!(
+        db.observations_for_file(&shop, "src/login.rs", 10)
+            .unwrap()
+            .len(),
+        2
+    );
+    // The tool use is linked to its imported observation.
+    let events = db.tool_events_for_observation(fix.id).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].tool_use_id, "toolu_01");
+    // Projects stay apart.
+    assert_eq!(
+        db.recent_observations(&ProjectScope::one("blog"), &[], 10, None)
+            .unwrap()
+            .len(),
+        1
+    );
+    // Keyword search works on imported rows (FTS kept by triggers).
+    let hits = count(
+        &store,
+        "SELECT COUNT(*) FROM observations_fts WHERE observations_fts MATCH 'cookie'",
+    );
+    assert_eq!(hits, 3);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM summaries_fts WHERE summaries_fts MATCH 'regression'"
+        ),
+        1
+    );
+    // Legacy rows are kept verbatim.
+    let legacy = db.legacy_rows("pending_messages").unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].1["tool_name"], "Read");
+    // Nothing is queued: imported records are already compressed.
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM pending_work"), 0);
+
+    // A second run adds nothing.
+    let again = import(&mut store, &src, &Options { dry_run: false }).unwrap();
+    assert_eq!(again.imported_total(), 0, "{:?}", again.tables);
+    assert_eq!(again.tables["observations"].existing, 4);
+    assert_eq!(again.tables["pending_messages"].existing, 1);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM observations"), 4);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM user_prompts"), 4);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM legacy_rows"), 1);
+    assert_eq!(snapshot(&src), before, "the source changed");
+}
+
+#[test]
+fn dry_run_writes_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+    let r = import(&mut store, &src, &Options { dry_run: true }).unwrap();
+    assert!(r.dry_run);
+    assert_eq!(r.tables["observations"].imported, 4);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM observations"), 0);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM sessions"), 0);
+}
+
+#[test]
+fn a_session_cmr_already_has_is_joined_not_duplicated() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+    // cmr captured the same Claude Code session under its own memory id.
+    let (ours, _) = store
+        .db()
+        .get_or_create_session(&cmr_storage::NewSession {
+            content_session_id: "cc-session-a".into(),
+            platform_source: None,
+            project: "shop".into(),
+            cwd: None,
+            user_prompt: None,
+            memory_session_id: Some("cmr-own-id".into()),
+            started_at_epoch: None,
+        })
+        .unwrap();
+    let r = import(&mut store, &src, &Options { dry_run: false }).unwrap();
+    assert_eq!(r.tables["sdk_sessions"].existing, 1);
+    assert_eq!(r.tables["sdk_sessions"].imported, 1);
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM sessions"), 2);
+    let n: i64 = store
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM observations WHERE memory_session_id = 'cmr-own-id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 3);
+    let prompts = store.db().prompts_for_session(ours.id).unwrap();
+    assert_eq!(prompts.len(), 3);
+}
+
+#[test]
+fn a_database_file_path_works_and_other_files_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+    let r = import(
+        &mut store,
+        &src.join("claude-mem.db"),
+        &Options { dry_run: true },
+    )
+    .unwrap();
+    assert_eq!(r.tables["observations"].imported, 4);
+
+    let missing = import(
+        &mut store,
+        &tmp.path().join("nope"),
+        &Options { dry_run: true },
+    );
+    assert!(missing.is_err());
+    let other = tmp.path().join("other.db");
+    Connection::open(&other)
+        .unwrap()
+        .execute_batch("CREATE TABLE t (x)")
+        .unwrap();
+    let err = import(&mut store, &other, &Options { dry_run: true }).unwrap_err();
+    assert!(
+        err.to_string().contains("not a claude-mem database"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_wal_source_is_read_without_creating_files_next_to_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = claude_mem_dir(tmp.path());
+    // As a running claude-mem leaves it: WAL mode, then closed.
+    {
+        let c = Connection::open(src.join("claude-mem.db")).unwrap();
+        let _: String = c
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .unwrap();
+    }
+    let before = snapshot(&src);
+    let mut store = Store::open(tmp.path().join("cmr/memory.db")).unwrap();
+    let r = import(&mut store, &src, &Options { dry_run: false }).unwrap();
+    assert_eq!(r.tables["observations"].imported, 4);
+    assert_eq!(
+        snapshot(&src),
+        before,
+        "files appeared or changed next to the source"
+    );
+}
+
+#[test]
+fn settings_that_differ_become_config_commands() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("settings.json"),
+        r#"{"CLAUDE_MEM_MODE":"code","CLAUDE_MEM_CONTEXT_OBSERVATIONS":"25",
+            "CLAUDE_MEM_EXCLUDED_PROJECTS":"secret-*, scratch","CLAUDE_MEM_SKIP_TOOLS":"Skill,TodoWrite,SlashCommand,AskUserQuestion,ListMcpResourcesTool",
+            "CLAUDE_MEM_TELEMETRY":"true"}"#,
+    )
+    .unwrap();
+    let s = settings_suggestions(tmp.path());
+    assert_eq!(
+        s,
+        vec![
+            r#"cmr config set capture.excluded_projects '["secret-*", "scratch"]'"#.to_string(),
+            "cmr config set context.observations '25'".to_string(),
+        ]
+    );
+}
