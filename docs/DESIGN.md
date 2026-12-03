@@ -1141,7 +1141,11 @@ Claude Code's own plugin manager (that copy calls `cmr` from PATH).
   database (claude-mem's normal mode) is copied with its `-wal` file to a
   temporary directory, because SQLite creates `-wal` and `-shm` next to a
   WAL database even for a read-only reader. Tested by hashing the source
-  directory before and after. **Change (step 5)**: two plain file copies
+  directory before and after. The temporary directory is new, with a
+  random name and mode 0700 (as the observer's working directory), and is
+  removed on success and on failure: the copy holds the unredacted
+  claude-mem database, so other local users must not read it, and a
+  directory someone else made first must never be used. **Change (step 5)**: two plain file copies
   can tear while claude-mem still writes (a checkpoint rewrites pages of
   the main file), so the pair is copied again until neither file changed
   during the copy (5 tries, then a clear error asking to stop claude-mem's

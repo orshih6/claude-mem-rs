@@ -2,7 +2,8 @@
 //!
 //! - **Read-only on the source.** A rollback-journal database is opened
 //!   read-only. A WAL database (claude-mem's normal mode) is copied, with
-//!   its `-wal` file, to a temporary directory and the copy is read (copied
+//!   its `-wal` file, to a new private temporary directory (random name,
+//!   mode 0700, removed afterwards) and the copy is read (copied
 //!   again if either file changed during the copy, then `quick_check`ed),
 //!   because SQLite creates `-wal` and `-shm` files next to a WAL database
 //!   even for a read-only reader. Nothing is ever written next to the
@@ -124,19 +125,25 @@ pub fn resolve_source(path: &Path) -> Result<PathBuf, ImportError> {
 }
 
 /// A read-only handle on the source. Holds the temporary copy, if one was
-/// needed, for as long as it is read.
+/// needed, for as long as it is read; the directory is removed on drop.
 struct Source {
     conn: Connection,
-    _copy: Option<TempDir>,
+    _copy: Option<tempfile::TempDir>,
 }
 
-/// A small temporary directory removed on drop (no extra crate).
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+/// A new private directory for the copy of the source: random name, made
+/// fresh (never one that already exists), mode 0700 on Unix, so other
+/// local users can neither read the unredacted copy nor swap it.
+fn private_copy_dir(base: &Path) -> Result<tempfile::TempDir, ImportError> {
+    let mut b = tempfile::Builder::new();
+    b.prefix("cmr-import-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        b.permissions(std::fs::Permissions::from_mode(0o700));
     }
+    b.tempdir_in(base)
+        .map_err(|e| ImportError::Source(format!("temporary directory: {e}")))
 }
 
 fn open_ro(path: &Path) -> rusqlite::Result<Connection> {
@@ -169,6 +176,12 @@ fn is_wal(path: &Path) -> bool {
 const COPY_TRIES: usize = 5;
 
 fn open_source(path: &Path) -> Result<Source, ImportError> {
+    open_source_in(path, &std::env::temp_dir())
+}
+
+/// `open_source`, with the copy (if one is needed) in a new private
+/// directory under `tmp_base`.
+fn open_source_in(path: &Path, tmp_base: &Path) -> Result<Source, ImportError> {
     let wal = PathBuf::from(format!("{}-wal", path.display()));
     if !is_wal(path) && !wal.exists() {
         if let Ok(conn) = open_ro(path) {
@@ -176,13 +189,8 @@ fn open_source(path: &Path) -> Result<Source, ImportError> {
         }
     }
     // Copy the database (and its WAL, if any) and read the copy.
-    let dir = std::env::temp_dir().join(format!(
-        "cmr-import-{}-{}",
-        std::process::id(),
-        cmr_storage::now_ms()
-    ));
-    std::fs::create_dir_all(&dir).map_err(src_err)?;
-    let guard = TempDir(dir.clone());
+    let guard = private_copy_dir(tmp_base)?;
+    let dir = guard.path();
     let copy = dir.join(DB_FILENAME);
     let copy_wal = dir.join(format!("{DB_FILENAME}-wal"));
     // Two plain copies can tear while claude-mem writes (a checkpoint
@@ -1020,4 +1028,75 @@ pub fn settings_suggestions(data_dir: &Path) -> Vec<String> {
         out.push(format!("cmr config set {to} '{value}'"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wal_source(root: &Path) -> PathBuf {
+        let path = root.join(DB_FILENAME);
+        let c = Connection::open(&path).unwrap();
+        let _: String = c
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .unwrap();
+        c.execute_batch("CREATE TABLE t (x TEXT); INSERT INTO t VALUES ('secret');")
+            .unwrap();
+        path
+    }
+
+    /// The copy of a WAL source lives in a new directory of its own, owner
+    /// only, and the directory is gone once the source is dropped.
+    #[test]
+    fn a_wal_copy_is_private_and_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let src = wal_source(root.path());
+        // A world-readable source file: the copy keeps that mode.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let base = root.path().join("tmp");
+        std::fs::create_dir(&base).unwrap();
+        let s = open_source_in(&src, &base).unwrap();
+        let dir = s._copy.as_ref().expect("a WAL source is copied").path();
+        assert_eq!(dir.parent(), Some(base.as_path()));
+        let name = dir.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("cmr-import-"), "{name}");
+        assert!(
+            !name.contains(&std::process::id().to_string()),
+            "a predictable name: {name}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "copy directory mode {mode:o}");
+        }
+        let x: String = s
+            .conn
+            .query_row("SELECT x FROM t", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(x, "secret");
+        drop(s);
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    }
+
+    /// A copy that fails its check leaves no directory behind.
+    #[test]
+    fn a_failed_copy_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join(DB_FILENAME);
+        // WAL header bytes, the rest is not a database.
+        let mut bytes = b"SQLite format 3\0".to_vec();
+        bytes.resize(4096, 0xAB);
+        bytes[18] = 2;
+        bytes[19] = 2;
+        std::fs::write(&src, bytes).unwrap();
+        let base = root.path().join("tmp");
+        std::fs::create_dir(&base).unwrap();
+        assert!(open_source_in(&src, &base).is_err());
+        assert_eq!(std::fs::read_dir(&base).unwrap().count(), 0);
+    }
 }

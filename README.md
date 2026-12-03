@@ -225,8 +225,9 @@ cmr import claude-mem ~/.claude-mem
 The path is claude-mem's data directory (with `claude-mem.db`) or the
 database file. The import:
 
-- never changes the source: a WAL database is copied to a temporary
-  directory first, so not even `-wal` or `-shm` files appear next to it;
+- never changes the source: a WAL database is copied to a new private
+  temporary directory first (owner only, removed afterwards), so not even
+  `-wal` or `-shm` files appear next to it;
 - copies sessions, observations, summaries, prompts (private turns too) and
   raw tool uses; columns cmr has no place for are kept with each row, and
   tables of features cmr does not have are kept as rows;
