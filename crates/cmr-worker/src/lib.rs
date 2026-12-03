@@ -11,6 +11,7 @@
 //! provider child (a `claude -p` run) is killed. `worker.json` is removed;
 //! the OS drops the lock.
 
+mod embed;
 mod http;
 pub mod runner;
 
@@ -50,6 +51,12 @@ pub struct WorkerState {
     pub last_activity: AtomicI64,
     pub busy: AtomicUsize,
     pub started_at: i64,
+    /// Wakes the embedding task (a result was stored, a nudge came).
+    pub embed_wake: Notify,
+    /// Records still waiting for a vector; -1 when vectors are off.
+    pub embed_backlog: AtomicI64,
+    /// What the embedder is, or why there is none (for status).
+    pub embed_note: Mutex<String>,
 }
 
 impl WorkerState {
@@ -187,6 +194,9 @@ async fn serve(data: DataDir, config: Config, token: String) -> Result<(), Start
         last_activity: AtomicI64::new(now_ms()),
         busy: AtomicUsize::new(0),
         started_at: now_ms(),
+        embed_wake: Notify::new(),
+        embed_backlog: AtomicI64::new(-1),
+        embed_note: Mutex::new(String::new()),
     });
     WorkerInfo {
         pid: std::process::id(),
@@ -203,6 +213,7 @@ async fn serve(data: DataDir, config: Config, token: String) -> Result<(), Start
     for n in 0..state.config.queue.concurrency {
         runners.push(tokio::spawn(runner::run_loop(state.clone(), n)));
     }
+    runners.push(tokio::spawn(embed::run_loop(state.clone())));
     let server = tokio::spawn(http::serve(state.clone(), listener));
     tokio::spawn(idle_monitor(state.clone()));
     tokio::spawn(signals(state.clone()));
@@ -240,7 +251,10 @@ async fn idle_monitor(state: Arc<WorkerState>) {
             _ = rx.changed() => return,
         }
         let quiet_ms = now_ms() - state.last_activity.load(Ordering::SeqCst);
-        if quiet_ms < idle as i64 * 1000 || state.busy.load(Ordering::SeqCst) > 0 {
+        if quiet_ms < idle as i64 * 1000
+            || state.busy.load(Ordering::SeqCst) > 0
+            || state.embed_backlog.load(Ordering::SeqCst) > 0
+        {
             continue;
         }
         let open = runner::with_db(&state, |s| s.db().queue_stats())

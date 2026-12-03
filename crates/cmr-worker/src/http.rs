@@ -98,6 +98,7 @@ async fn shutdown(State(state): State<Arc<WorkerState>>) -> Json<Value> {
 async fn nudge(State(state): State<Arc<WorkerState>>) -> Json<Value> {
     state.touch();
     state.wake.notify_waiters();
+    state.embed_wake.notify_one();
     Json(json!({"ok": true}))
 }
 
@@ -121,6 +122,8 @@ async fn status(State(state): State<Arc<WorkerState>>) -> Response {
         "providers": providers,
         "notes": state.chain.notes,
         "paused": runner::paused_snapshot(&state),
+        "embedder": state.embed_note.lock().map(|n| n.clone()).unwrap_or_default(),
+        "embed_backlog": state.embed_backlog.load(Ordering::SeqCst),
     }))
     .into_response()
 }

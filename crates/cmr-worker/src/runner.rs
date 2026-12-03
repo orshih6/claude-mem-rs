@@ -108,6 +108,8 @@ pub async fn run_loop(state: Arc<WorkerState>, n: usize) {
         }
         state.busy.fetch_sub(1, Ordering::SeqCst);
         state.touch();
+        // New records may need vectors.
+        state.embed_wake.notify_one();
     }
 }
 
