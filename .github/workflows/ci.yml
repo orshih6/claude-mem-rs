@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: fmt, clippy, tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Includes the end-to-end test (crates/cmr/tests/e2e.rs). No test uses
+      # the network, an API key, `claude -p` or a model download.
+      - run: cargo test --locked
+      - run: cargo check --locked -p cmr-search --no-default-features
+
+  msrv:
+    name: minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t cmr:ci .
+      - name: refuses to start without a token
+        run: |
+          if docker run --rm cmr:ci; then echo "started without a token"; exit 1; fi
+      - name: starts with a token and answers
+        run: |
+          docker run -d --name cmr -p 127.0.0.1:37777:37777 -e CMR_TOKEN=ci-token-0123456789abcdef cmr:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:37777/api/health; then break; fi
+            sleep 1
+          done
+          curl -fsS -H "Authorization: Bearer ci-token-0123456789abcdef" http://127.0.0.1:37777/api/v1/status
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:37777/api/v1/status)" = 401
+          docker rm -f cmr

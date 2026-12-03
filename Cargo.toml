@@ -6,8 +6,9 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-# 1.89: std::fs::File::try_lock, used for the worker lock without unsafe code.
-rust-version = "1.89"
+# 1.95: the locked dependencies need it (tract-onnx through parking_lot
+# 0.13). Our own code needs 1.89 (std::fs::File::try_lock).
+rust-version = "1.95"
 
 [workspace.dependencies]
 cmr-storage = { path = "crates/cmr-storage" }
