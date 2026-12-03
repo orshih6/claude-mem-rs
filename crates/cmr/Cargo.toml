@@ -1,0 +1,30 @@
+[package]
+name = "cmr"
+description = "cmr: memory across Claude Code sessions, self-hosted and free. A Rust rewrite of claude-mem."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cmr"
+path = "src/main.rs"
+
+[dependencies]
+cmr-core.workspace = true
+cmr-storage.workspace = true
+cmr-providers.workspace = true
+cmr-hooks.workspace = true
+cmr-worker.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+tokio.workspace = true
+rusqlite.workspace = true
+
+[lints]
+workspace = true

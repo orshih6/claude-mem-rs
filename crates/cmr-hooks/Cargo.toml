@@ -1,0 +1,19 @@
+[package]
+name = "cmr-hooks"
+description = "Claude Code hook handlers for cmr: read the event, strip and redact, write to SQLite, print the envelope, exit 0."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cmr-core.workspace = true
+cmr-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -11,6 +11,7 @@ pub mod paths;
 pub mod privacy;
 pub mod project;
 pub mod prompts;
+pub mod runtime;
 
 pub use config::Config;
 pub use mode::Mode;

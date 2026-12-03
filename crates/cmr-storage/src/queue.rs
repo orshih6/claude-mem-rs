@@ -451,6 +451,26 @@ impl Db<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Items of a session that are still to do (pending or processing),
+    /// optionally of one kind.
+    pub fn open_work_for_session(&self, session_id: i64, kind: Option<WorkKind>) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_work WHERE session_id = ?1
+               AND status IN ('pending', 'processing') AND (?2 IS NULL OR kind = ?2)",
+            params![session_id, kind.map(|k| k.as_str())],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The earliest time a pending item becomes ready, if any is pending.
+    pub fn next_available_epoch(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(available_at_epoch) FROM pending_work WHERE status = 'pending'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn queue_stats(&self) -> Result<QueueStats> {
         let mut stats = QueueStats::default();
         let mut stmt = self

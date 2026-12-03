@@ -302,3 +302,24 @@ fn recovery_after_a_real_process_abort() {
     db.complete_work(id, "parent").unwrap();
     assert_eq!(db.queue_stats().unwrap(), Default::default());
 }
+
+#[test]
+fn open_work_and_next_available() {
+    let store = Store::open_in_memory().unwrap();
+    let db = store.db();
+    let s = session(&db, "c1", "alpha");
+    assert_eq!(db.next_available_epoch().unwrap(), None);
+    db.enqueue(&work(s.id, Some("a"), 10)).unwrap();
+    db.enqueue(&NewWork {
+        kind: WorkKind::Summarize,
+        ..work(s.id, Some("b"), 5)
+    })
+    .unwrap();
+    assert_eq!(db.open_work_for_session(s.id, None).unwrap(), 2);
+    assert_eq!(
+        db.open_work_for_session(s.id, Some(WorkKind::Summarize))
+            .unwrap(),
+        1
+    );
+    assert_eq!(db.next_available_epoch().unwrap(), Some(5));
+}
