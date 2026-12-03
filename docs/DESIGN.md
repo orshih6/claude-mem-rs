@@ -578,9 +578,15 @@ pub enum ProviderError {
   `--setting-sources=` (none of the user's settings, so their allow rules,
   default mode, hooks and MCP servers do not apply), `--strict-mcp-config`,
   `--disable-slash-commands`, `--no-session-persistence` and
-  `--max-turns=1`. Each is one token and comes after `extra_args`;
-  `extra_args` that name any of these flags (or `--add-dir`, `--settings`,
-  `--mcp-config`, `--dangerously-skip-permissions` and similar) are refused.
+  `--max-turns=1`. Each is one token and comes after `extra_args`.
+  `extra_args` is an allow list, not a block list: only
+  `--fallback-model`, `--effort` and `--append-system-prompt`, each with
+  one value that does not start with `-`, are accepted. Anything else is
+  refused and the child is never started: `--` (it would turn every
+  lockdown flag after it into a prompt operand), flags that add tools or
+  connections without naming a locked flag (`--chrome`, `--ide`,
+  `--worktree`, `--remote-control` and so on), and every flag a later CLI
+  version adds. A block list cannot keep up with those.
   claude-mem's `canUseTool` audit callback has no `claude -p` flag and is
   not built. Our hooks exit at once when
   they see that variable, so the observer's own session is never recorded
@@ -794,8 +800,9 @@ Providers and the chain:
   `extra_args`, then the lockdown flags of 4.4 (`observer_args` in
   `crates/cmr-providers/src/claude_cli.rs`, pinned by its tests and by the
   stub-script test that reads the child's argv), the prompt on stdin, in a
-  temporary directory, with `CMR_INTERNAL=1`. `extra_args` that would
-  loosen the lockdown make the provider unavailable with a message. A reply with `is_error` or a
+  temporary directory, with `CMR_INTERNAL=1`. `extra_args` outside the
+  allow list of 4.4 make the provider unavailable with a message naming
+  the refused entry and the allowed flags. A reply with `is_error` or a
   failed exit is classified as quota, auth or other from its text.
 - Order of handling for one item: each provider in turn; a paused provider
   is skipped. Bad output is retried once with the schema restated (in the

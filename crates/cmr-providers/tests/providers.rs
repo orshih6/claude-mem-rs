@@ -274,23 +274,36 @@ async fn claude_cli_stub_errors() {
     assert!(t.elapsed() < Duration::from_secs(5));
     // extra_args that would give tools back are refused, and the child is
     // never started.
-    let dir = tempfile::tempdir().unwrap();
-    let script = stub_script(dir.path(), "echo should-not-run");
-    let pc = ProviderConfig {
-        kind: "claude-cli".into(),
-        command: Some(script),
-        extra_args: vec!["--permission-mode".into(), "bypassPermissions".into()],
-        ..Default::default()
-    };
-    let c = ModelCompressor {
-        model: ClaudeCli::new("claude", &pc, Duration::from_secs(5)),
-        mode: Mode::code(),
-    };
-    assert!(matches!(
-        c.observe(&job()).await,
-        Err(ProviderError::Unavailable(_))
-    ));
-    assert!(!dir.path().join("args.txt").exists());
+    // `--` would make every lockdown flag after it a prompt operand, and
+    // flags such as `--chrome` add tools without naming a locked flag.
+    for extra in [
+        vec!["--permission-mode", "bypassPermissions"],
+        vec!["--"],
+        vec!["--effort", "low", "--"],
+        vec!["--chrome"],
+        vec!["--worktree"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = stub_script(dir.path(), "echo should-not-run");
+        let pc = ProviderConfig {
+            kind: "claude-cli".into(),
+            command: Some(script),
+            extra_args: extra.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let c = ModelCompressor {
+            model: ClaudeCli::new("claude", &pc, Duration::from_secs(5)),
+            mode: Mode::code(),
+        };
+        match c.observe(&job()).await {
+            Err(ProviderError::Unavailable(m)) => assert!(m.contains("extra_args refused"), "{m}"),
+            other => panic!("{extra:?} not refused: {:?}", other.map(|_| ())),
+        }
+        assert!(
+            !dir.path().join("args.txt").exists(),
+            "{extra:?} started the child"
+        );
+    }
     assert!(matches!(
         cli("/nonexistent/claude".into(), Duration::from_secs(1))
             .observe(&job())

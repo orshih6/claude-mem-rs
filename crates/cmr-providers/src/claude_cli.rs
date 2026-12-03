@@ -14,7 +14,7 @@
 //! (`src/sdk/hardened-options.ts`): no built-in tools, an explicit deny
 //! list, `dontAsk` permissions, none of the user's settings files, no MCP
 //! servers, no slash commands and no saved session. `extra_args` may not
-//! change any of that.
+//! change any of that: only the flags in [`ALLOWED_EXTRA_FLAGS`] pass.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -85,40 +85,45 @@ pub const OBSERVER_DISALLOWED_TOOLS: &[&str] = &[
     "Skill",
 ];
 
-/// Flags `extra_args` may not carry, because each could give the observer
-/// tools, permissions, settings, MCP servers or directories back.
-pub const LOCKED_FLAGS: &[&str] = &[
-    "--tools",
-    "--allowedTools",
-    "--allowed-tools",
-    "--disallowedTools",
-    "--disallowed-tools",
-    "--permission-mode",
-    "--permission-prompt-tool",
-    "--dangerously-skip-permissions",
-    "--allow-dangerously-skip-permissions",
-    "--setting-sources",
-    "--settings",
-    "--mcp-config",
-    "--strict-mcp-config",
-    "--add-dir",
-    "--plugin-dir",
-    "--agents",
-    "--agent",
-    "--max-turns",
-    "--continue",
-    "--resume",
-    "-c",
-    "-r",
-];
+/// The only flags `extra_args` may carry, each followed by one value (as
+/// the next entry or as `--flag=value`). None of them can give the observer
+/// tools, permissions, settings, MCP servers, directories or connections.
+/// Anything else, `--` included, is refused: a block list cannot keep up
+/// with new CLI flags (`--chrome`, `--ide`, `--worktree`, ...), and `--`
+/// would turn every lockdown flag after it into a prompt operand.
+pub const ALLOWED_EXTRA_FLAGS: &[&str] =
+    &["--fallback-model", "--effort", "--append-system-prompt"];
 
-/// The first entry of `extra_args` that would weaken the lockdown.
-pub fn locked_extra_arg(extra_args: &[String]) -> Option<&str> {
-    extra_args.iter().map(String::as_str).find(|a| {
-        LOCKED_FLAGS
-            .iter()
-            .any(|f| a == f || a.strip_prefix(f).is_some_and(|r| r.starts_with('=')))
-    })
+/// Checks `extra_args` against [`ALLOWED_EXTRA_FLAGS`]. The error names the
+/// first entry that is not allowed and why.
+pub fn check_extra_args(extra_args: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < extra_args.len() {
+        let a = extra_args[i].as_str();
+        if let Some((flag, value)) = a.split_once('=') {
+            if !ALLOWED_EXTRA_FLAGS.contains(&flag) {
+                return Err(format!("{a:?} is not an allowed flag"));
+            }
+            if value.is_empty() {
+                return Err(format!("{flag} needs a value"));
+            }
+            i += 1;
+            continue;
+        }
+        if !ALLOWED_EXTRA_FLAGS.contains(&a) {
+            return Err(format!("{a:?} is not an allowed flag"));
+        }
+        match extra_args.get(i + 1) {
+            None => return Err(format!("{a} needs a value")),
+            // A value that looks like a flag would be read as one by some
+            // parsers; refuse it rather than guess.
+            Some(v) if v.starts_with('-') => {
+                return Err(format!("the value of {a} may not start with '-': {v:?}"))
+            }
+            Some(_) => i += 2,
+        }
+    }
+    Ok(())
 }
 
 /// The full argv after the command. The lockdown flags come last and each
@@ -198,9 +203,10 @@ impl TextModel for ClaudeCli {
                 self.command
             )));
         };
-        if let Some(bad) = locked_extra_arg(&self.extra_args) {
+        if let Err(why) = check_extra_args(&self.extra_args) {
             return Err(ProviderError::Unavailable(format!(
-                "extra_args may not contain {bad}: it would loosen the observer's no-tools lockdown"
+                "extra_args refused, {why}: only {} (each with a value) are allowed, so the observer keeps no tools",
+                ALLOWED_EXTRA_FLAGS.join(", ")
             )));
         }
         let workdir = std::env::temp_dir().join(format!("cmr-observer-{}", std::process::id()));
@@ -311,27 +317,53 @@ mod tests {
         let at = a.iter().position(|x| x == "sonnet").unwrap();
         let lock = a.iter().position(|x| x == "--tools=").unwrap();
         assert!(at < lock);
-        assert_eq!(locked_extra_arg(&extra), None);
+        assert_eq!(check_extra_args(&extra), Ok(()));
+    }
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
     }
 
     #[test]
-    fn extra_args_cannot_unlock() {
-        for bad in [
-            "--tools",
-            "--tools=Bash",
-            "--allowedTools=Read",
-            "--permission-mode",
-            "--dangerously-skip-permissions",
-            "--setting-sources=user",
-            "--settings",
-            "--mcp-config=x.json",
-            "--add-dir",
+    fn extra_args_allow_list() {
+        for ok in [
+            &["--fallback-model", "sonnet"][..],
+            &["--effort=high"],
+            &["--append-system-prompt", "Be brief."],
+            &["--effort", "low", "--fallback-model=sonnet"],
+            &[],
         ] {
-            let extra = vec![bad.to_string()];
-            assert_eq!(locked_extra_arg(&extra), Some(bad), "{bad} allowed");
+            assert_eq!(check_extra_args(&args(ok)), Ok(()), "{ok:?} refused");
         }
-        // A flag that only shares a prefix is fine.
-        assert_eq!(locked_extra_arg(&["--toolsy".to_string()]), None);
+        for bad in [
+            // `--` turns every lockdown flag after it into a prompt operand.
+            &["--"][..],
+            &["--effort", "low", "--"],
+            // Flags that add tools or connections without naming a locked one.
+            &["--chrome"],
+            &["--ide"],
+            &["--brief"],
+            &["--remote-control"],
+            &["--cloud"],
+            &["-w"],
+            &["--worktree", "x"],
+            // The old block list.
+            &["--tools=Bash"],
+            &["--permission-mode", "bypassPermissions"],
+            &["--dangerously-skip-permissions"],
+            &["--setting-sources=user"],
+            &["--mcp-config=x.json"],
+            &["--add-dir", "/"],
+            // A missing value, an empty one, or one that is a flag.
+            &["--effort"],
+            &["--effort="],
+            &["--fallback-model", "--tools=Bash"],
+            // Prefix tricks.
+            &["--effortx=1"],
+            &["--fallback-model-x", "a"],
+        ] {
+            assert!(check_extra_args(&args(bad)).is_err(), "{bad:?} allowed");
+        }
     }
 
     #[test]
