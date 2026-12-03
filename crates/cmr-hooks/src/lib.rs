@@ -12,6 +12,7 @@
 //! (`src/cli/hook-command.ts`).
 
 pub mod input;
+pub mod remote;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,7 +30,7 @@ use cmr_storage::{
 };
 use serde_json::{json, Value};
 
-pub use input::{normalize, HookInput, HookKind};
+pub use input::{normalize, HookInput, HookKind, RemoteHints};
 
 /// Env switches that turn hooks off before stdin is read (claude-mem has
 /// the same set under `CLAUDE_MEM_DISABLE_*`).
@@ -93,7 +94,7 @@ impl HookEnv {
         })
     }
 
-    fn log(&self, line: &str) {
+    pub fn log(&self, line: &str) {
         append_log(&self.data.hook_log_path(), line);
     }
 
@@ -164,7 +165,11 @@ fn project_of(env: &HookEnv, input: &HookInput) -> Option<(ProjectContext, PathB
             .map(|p| p.display().to_string())
             .unwrap_or_default()
     }));
-    let project = project_for(&cwd);
+    let project = input
+        .remote
+        .as_ref()
+        .and_then(|r| r.project.clone())
+        .unwrap_or_else(|| project_for(&cwd));
     if is_excluded(
         &env.config.capture.excluded_projects,
         &project.primary,
@@ -564,7 +569,10 @@ fn pre_tool_use(env: &HookEnv, input: &HookInput) -> Result<HookResult, String> 
         } else {
             cwd.join(&p)
         };
-        let size = std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0);
+        let size = match input.remote.as_ref() {
+            Some(r) => r.file_sizes.get(&p).copied().unwrap_or(0),
+            None => std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0),
+        };
         if size < FILE_CONTEXT_MIN_BYTES {
             continue;
         }

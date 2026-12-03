@@ -126,6 +126,84 @@ pub fn http_request(
     Ok((status, body))
 }
 
+/// A remote worker named by `worker.url` (a shared server, for example the
+/// Docker image). Plain `http://host[:port][/prefix]` only: put the server
+/// on a private network (WireGuard, Tailscale) or behind an SSH tunnel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteWorker {
+    pub host: String,
+    pub port: u16,
+    /// Path prefix without a trailing slash ("" for none).
+    pub base: String,
+    pub token: String,
+}
+
+impl RemoteWorker {
+    /// `None` when `worker.url` is empty (local mode). An error when it is
+    /// set but unusable: bad URL, https, or no token in `worker.token_env`.
+    pub fn from_config(cfg: &crate::Config) -> Result<Option<RemoteWorker>, String> {
+        let url = cfg.worker.url.trim();
+        if url.is_empty() {
+            return Ok(None);
+        }
+        let rest = if let Some(r) = url.strip_prefix("http://") {
+            r
+        } else if url.starts_with("https://") {
+            return Err("worker.url: https is not supported by the hook client; reach the server over a private network or an SSH tunnel with http://".into());
+        } else {
+            return Err(format!("worker.url {url:?} must start with http://"));
+        };
+        let (authority, base) = match rest.find('/') {
+            Some(i) => (&rest[..i], rest[i..].trim_end_matches('/').to_string()),
+            None => (rest, String::new()),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((h, p)) if !h.ends_with(']') || h.starts_with('[') => (
+                h.trim_start_matches('[').trim_end_matches(']').to_string(),
+                p.parse::<u16>()
+                    .map_err(|_| format!("worker.url: bad port {p:?}"))?,
+            ),
+            _ => (authority.to_string(), 80),
+        };
+        if host.is_empty() {
+            return Err("worker.url has no host".into());
+        }
+        let env = cfg.worker.token_env.trim();
+        if env.is_empty() {
+            return Err("worker.url is set but worker.token_env is empty: name the env variable that holds the server's token".into());
+        }
+        let token = std::env::var(env)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| format!("worker.url is set but ${env} is empty"))?;
+        Ok(Some(RemoteWorker {
+            host,
+            port,
+            base,
+            token: token.trim().to_string(),
+        }))
+    }
+
+    /// One request to the remote worker. Returns the status and body.
+    pub fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        timeout: Duration,
+    ) -> std::io::Result<(u16, String)> {
+        http_request(
+            &self.host,
+            self.port,
+            method,
+            &format!("{}{path}", self.base),
+            Some(&self.token),
+            body,
+            timeout,
+        )
+    }
+}
+
 /// Tells a running worker to look at the queue now. Best effort, 200 ms.
 pub fn nudge_worker(data: &DataDir) -> bool {
     let Some(info) = WorkerInfo::read(data) else {
@@ -151,6 +229,33 @@ pub fn nudge_worker(data: &DataDir) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_worker_urls() {
+        let mut cfg = crate::Config::default();
+        assert_eq!(RemoteWorker::from_config(&cfg).unwrap(), None);
+        cfg.worker.url = "https://mem.example".into();
+        cfg.worker.token_env = "CMR_TEST_REMOTE_TOKEN_A".into();
+        assert!(RemoteWorker::from_config(&cfg)
+            .unwrap_err()
+            .contains("https"));
+        cfg.worker.url = "http://10.0.0.5:37777/cmr/".into();
+        assert!(RemoteWorker::from_config(&cfg)
+            .unwrap_err()
+            .contains("CMR_TEST_REMOTE_TOKEN_A"));
+        cfg.worker.token_env = "PATH".into();
+        let r = RemoteWorker::from_config(&cfg).unwrap().unwrap();
+        assert_eq!(
+            (r.host.as_str(), r.port, r.base.as_str()),
+            ("10.0.0.5", 37777, "/cmr")
+        );
+        cfg.worker.url = "http://mem.lan".into();
+        let r = RemoteWorker::from_config(&cfg).unwrap().unwrap();
+        assert_eq!(
+            (r.host.as_str(), r.port, r.base.as_str()),
+            ("mem.lan", 80, "")
+        );
+    }
 
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {

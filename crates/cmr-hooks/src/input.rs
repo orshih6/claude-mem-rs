@@ -72,6 +72,77 @@ pub struct HookInput {
     pub failed: bool,
     /// `hook_event_name` from the payload, if any.
     pub hook_event_name: Option<String>,
+    /// Set when a laptop's hook sent the event to a remote worker: what the
+    /// laptop knows and the server cannot see (the project from the local
+    /// checkout, sizes of local files).
+    pub remote: Option<RemoteHints>,
+}
+
+/// The `cmr_remote` object of an event sent to a remote worker.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RemoteHints {
+    pub project: Option<cmr_core::project::ProjectContext>,
+    pub file_sizes: std::collections::HashMap<String, u64>,
+}
+
+impl RemoteHints {
+    pub fn from_json(v: &Value) -> Option<RemoteHints> {
+        let obj = v.as_object()?;
+        let project = obj.get("project").and_then(|p| {
+            let primary = p.get("primary")?.as_str()?.to_string();
+            if primary.is_empty() {
+                return None;
+            }
+            let mut all: Vec<String> = p
+                .get("all")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if all.first() != Some(&primary) {
+                all.retain(|x| x != &primary);
+                all.insert(0, primary.clone());
+            }
+            let root = p.get("root").and_then(Value::as_str).unwrap_or("");
+            Some(cmr_core::project::ProjectContext {
+                primary,
+                all,
+                root: root.into(),
+            })
+        });
+        let file_sizes = obj
+            .get("file_sizes")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_u64().map(|n| (k.clone(), n)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(RemoteHints {
+            project,
+            file_sizes,
+        })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        if let Some(p) = &self.project {
+            m.insert(
+                "project".into(),
+                serde_json::json!({"primary": p.primary, "all": p.all, "root": p.root.display().to_string()}),
+            );
+        }
+        m.insert(
+            "file_sizes".into(),
+            serde_json::to_value(&self.file_sizes).unwrap_or_default(),
+        );
+        Value::Object(m)
+    }
 }
 
 fn first_str(r: &Value, keys: &[&str]) -> Option<String> {
@@ -121,6 +192,7 @@ pub fn normalize(raw: &Value) -> HookInput {
         agent_type: agent_field(raw, &["agent_type", "agentType", "subagentType"]),
         failed,
         hook_event_name,
+        remote: raw.get("cmr_remote").and_then(RemoteHints::from_json),
     }
 }
 

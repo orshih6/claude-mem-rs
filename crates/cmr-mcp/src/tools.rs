@@ -65,6 +65,9 @@ pub struct ToolContext {
     /// The checkout the server runs in (Claude Code starts it there).
     pub cwd: PathBuf,
     pub home: Option<PathBuf>,
+    /// The project as the client named it (a laptop calling a remote
+    /// worker), instead of resolving `cwd` on this machine.
+    pub project_override: Option<ProjectContext>,
     store: OnceLock<Result<Store, String>>,
     embedder: OnceLock<Option<Arc<dyn Embedder>>>,
     /// Set by tests and the CLI to skip loading the model.
@@ -83,6 +86,7 @@ impl ToolContext {
             redactor,
             cwd,
             home: std::env::var_os("HOME").map(PathBuf::from),
+            project_override: None,
             store: OnceLock::new(),
             embedder: OnceLock::new(),
             embedder_override: None,
@@ -125,7 +129,10 @@ impl ToolContext {
     /// The checkout's project (and the projects it reads, such as a
     /// worktree's parent).
     pub fn checkout(&self) -> ProjectContext {
-        project_for(&self.cwd)
+        match &self.project_override {
+            Some(p) => p.clone(),
+            None => project_for(&self.cwd),
+        }
     }
 
     /// `project` argument, else the checkout.

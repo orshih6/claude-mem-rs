@@ -20,6 +20,8 @@ pub struct Env {
     pub home: PathBuf,
     pub data: PathBuf,
     pub project: PathBuf,
+    /// Extra environment for every command (remote-mode tokens).
+    pub extra_env: Vec<(String, String)>,
 }
 
 impl Env {
@@ -46,6 +48,7 @@ impl Env {
             home,
             data,
             project,
+            extra_env: Vec::new(),
         }
     }
 
@@ -58,6 +61,7 @@ impl Env {
             // No `claude` here, ever.
             .env("PATH", "/usr/bin:/bin")
             .env("TZ", "UTC")
+            .envs(self.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .current_dir(&self.project);
         c
     }
@@ -369,4 +373,42 @@ pub fn filled(embedder: &str) -> Env {
     let out = env.run(&["worker", "stop"]);
     assert!(out.status.success(), "{out:?}");
     env
+}
+
+/// One HTTP/1.1 request with any headers. Returns (status, head, body).
+/// The body is read until the server closes the connection.
+pub fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, String) {
+    use std::io::Read;
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let body = body.unwrap_or("");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {
+        req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    let _ = s.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), body.to_string())
 }
