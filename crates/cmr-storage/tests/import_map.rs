@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use cmem_storage::import_map::{self, Target};
-use cmem_storage::Store;
+use cmr_storage::import_map::{self, Target};
+use cmr_storage::Store;
 use rusqlite::Connection;
 
 const V77: &str = include_str!("fixtures/claude-mem-v77-schema.sql");

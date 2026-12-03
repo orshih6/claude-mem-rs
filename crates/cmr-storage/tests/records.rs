@@ -1,6 +1,6 @@
 mod common;
 
-use cmem_storage::{
+use cmr_storage::{
     observation_content_hash, DocKind, Embedding, Error, ExtraTable, NewSession, NewSummary,
     NewToolEvent, NewUserPrompt, ProjectScope, SessionStatus, Store,
 };
@@ -213,7 +213,7 @@ fn observations_are_isolated_per_project() {
         .id;
 
     let alpha = ProjectScope::one("alpha");
-    let ids = |v: Vec<cmem_storage::Observation>| v.into_iter().map(|o| o.id).collect::<Vec<_>>();
+    let ids = |v: Vec<cmr_storage::Observation>| v.into_iter().map(|o| o.id).collect::<Vec<_>>();
     assert_eq!(
         ids(db.recent_observations(&alpha, &[], 10, None).unwrap()),
         vec![oa]
@@ -507,9 +507,9 @@ fn deleting_a_session_removes_everything_it_owns() {
         created_at_epoch: None,
     })
     .unwrap();
-    db.enqueue(&cmem_storage::NewWork {
+    db.enqueue(&cmr_storage::NewWork {
         session_id: s.id,
-        kind: cmem_storage::WorkKind::Observation,
+        kind: cmr_storage::WorkKind::Observation,
         dedup_key: None,
         payload: json!({}),
         now_epoch: 1,
@@ -555,7 +555,7 @@ fn legacy_rows_extra_columns_and_kv() {
 fn transaction_rolls_back_on_error() {
     let mut store = Store::open_in_memory().unwrap();
     let s = session(&store.db(), "c1", "alpha");
-    let res: cmem_storage::Result<()> = store.transaction(|db| {
+    let res: cmr_storage::Result<()> = store.transaction(|db| {
         db.insert_observation(&observation(&s, "A", "a"))?;
         Err(Error::Invalid("boom".into()))
     });

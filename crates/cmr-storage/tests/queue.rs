@@ -2,7 +2,7 @@ mod common;
 
 use std::process::Command;
 
-use cmem_storage::{Error, NewWork, ProjectScope, RetryPolicy, Store, WorkKind, WorkStatus};
+use cmr_storage::{Error, NewWork, ProjectScope, RetryPolicy, Store, WorkKind, WorkStatus};
 use common::{observation, session};
 use serde_json::json;
 
@@ -85,7 +85,7 @@ fn completing_in_a_transaction_stores_the_result_exactly_once() {
     assert_eq!(item.id, id);
 
     // Failing after the insert rolls back both the result and the dequeue.
-    let res: cmem_storage::Result<()> = store.transaction(|db| {
+    let res: cmr_storage::Result<()> = store.transaction(|db| {
         db.insert_observation(&observation(&s, "T", "n"))?;
         db.complete_work(item.id, "w")?;
         Err(Error::Invalid("crash before commit".into()))

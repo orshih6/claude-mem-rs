@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use cmem_storage::{Db, NewObservation, NewSession, Session};
+use cmr_storage::{Db, NewObservation, NewSession, Session};
 
 pub fn session(db: &Db<'_>, content_id: &str, project: &str) -> Session {
     db.get_or_create_session(&NewSession {

@@ -1,5 +1,5 @@
-use cmem_storage::migrations::{self, Migration};
-use cmem_storage::{Error, Store};
+use cmr_storage::migrations::{self, Migration};
+use cmr_storage::{Error, Store};
 use rusqlite::Connection;
 
 const TABLES: &[&str] = &[

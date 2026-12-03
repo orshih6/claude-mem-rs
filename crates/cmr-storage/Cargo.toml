@@ -1,5 +1,5 @@
 [package]
-name = "cmem-storage"
+name = "cmr-storage"
 description = "SQLite storage for claude-mem-rs: schema, migrations, FTS5, typed access and the crash-safe work queue."
 version.workspace = true
 edition.workspace = true

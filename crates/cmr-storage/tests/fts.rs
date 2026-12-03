@@ -1,9 +1,9 @@
 mod common;
 
-use cmem_storage::{DocKind, FtsQuery, MatchMode, NewSummary, NewUserPrompt, ProjectScope, Store};
+use cmr_storage::{DocKind, FtsQuery, MatchMode, NewSummary, NewUserPrompt, ProjectScope, Store};
 use common::{observation, session};
 
-fn ids(hits: Vec<cmem_storage::FtsHit>) -> Vec<i64> {
+fn ids(hits: Vec<cmr_storage::FtsHit>) -> Vec<i64> {
     hits.into_iter().map(|h| h.id).collect()
 }
 

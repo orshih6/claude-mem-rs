@@ -13,7 +13,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     /// The database was written by a newer build.
-    #[error("database schema version {found} is newer than this build supports ({supported}); upgrade claude-mem-rs")]
+    #[error("database schema version {found} is newer than this build supports ({supported}); upgrade cmr")]
     SchemaTooNew { found: i64, supported: i64 },
 
     /// SQLite was built without FTS5. The bundled build always has it.
