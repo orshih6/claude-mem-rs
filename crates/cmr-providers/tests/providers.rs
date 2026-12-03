@@ -1,0 +1,280 @@
+//! Provider tests against a local stub HTTP server and a stub `claude`
+//! script. No network, no API key, never the real `claude`.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use cmr_core::config::ProviderConfig;
+use cmr_core::jobs::{ObservationJob, SummaryJob};
+use cmr_core::Mode;
+use cmr_providers::claude_cli::ClaudeCli;
+use cmr_providers::openai::OpenAiCompatible;
+use cmr_providers::{Compressor, ModelCompressor, Observed, ProviderError, Summarized};
+use serde_json::{json, Value};
+
+const GOOD_OBS: &str = "<observation><type>feature</type><title>Login uses PKCE</title><narrative>Added PKCE.</narrative><concepts><concept>how-it-works</concept></concepts><files_modified><file>src/auth.rs</file></files_modified></observation>";
+const GOOD_SUMMARY: &str =
+    "<summary><request>Fix login</request><completed>Login fixed</completed></summary>";
+
+#[derive(Clone)]
+struct Stub {
+    replies: Arc<Vec<(u16, String)>>,
+    calls: Arc<AtomicUsize>,
+    last_body: Arc<std::sync::Mutex<Value>>,
+    delay: Duration,
+}
+
+async fn handler(State(s): State<Stub>, Json(body): Json<Value>) -> Response {
+    let n = s.calls.fetch_add(1, Ordering::SeqCst);
+    *s.last_body.lock().unwrap() = body;
+    tokio::time::sleep(s.delay).await;
+    let (status, content) = s.replies[n.min(s.replies.len() - 1)].clone();
+    if status != 200 {
+        return (StatusCode::from_u16(status).unwrap(), content).into_response();
+    }
+    Json(json!({"choices": [{"message": {"role": "assistant", "content": content}}]}))
+        .into_response()
+}
+
+async fn stub(replies: Vec<(u16, &str)>, delay: Duration) -> (String, Stub) {
+    let s = Stub {
+        replies: Arc::new(
+            replies
+                .into_iter()
+                .map(|(c, t)| (c, t.to_string()))
+                .collect(),
+        ),
+        calls: Arc::new(AtomicUsize::new(0)),
+        last_body: Arc::new(std::sync::Mutex::new(Value::Null)),
+        delay,
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .with_state(s.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/v1"), s)
+}
+
+fn compressor(base: &str, timeout: Duration) -> ModelCompressor<OpenAiCompatible> {
+    let pc = ProviderConfig {
+        kind: "openai-compatible".into(),
+        base_url: Some(base.into()),
+        model: Some("stub-model".into()),
+        ..Default::default()
+    };
+    ModelCompressor {
+        model: OpenAiCompatible::new("stub", &pc, timeout).unwrap(),
+        mode: Mode::code(),
+    }
+}
+
+fn job() -> ObservationJob {
+    ObservationJob {
+        tool_name: "Edit".into(),
+        tool_input: json!({"file_path": "src/auth.rs"}),
+        tool_response: json!("ok"),
+        occurred_at_epoch: 1_700_000_000_000,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn openai_success() {
+    let (base, s) = stub(vec![(200, GOOD_OBS)], Duration::ZERO).await;
+    let c = compressor(&base, Duration::from_secs(5));
+    assert_eq!(c.id(), "stub:stub-model");
+    match c.observe(&job()).await.unwrap() {
+        Observed::Observations(o) => {
+            assert_eq!(o[0].title.as_deref(), Some("Login uses PKCE"));
+            assert_eq!(o[0].files_modified, vec!["src/auth.rs"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    let body = s.last_body.lock().unwrap().clone();
+    assert_eq!(body["model"], "stub-model");
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert!(body["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<what_happened>Edit</what_happened>"));
+}
+
+#[tokio::test]
+async fn openai_bad_output_retried_once() {
+    let (base, s) = stub(vec![(200, "Skipping."), (200, GOOD_OBS)], Duration::ZERO).await;
+    let c = compressor(&base, Duration::from_secs(5));
+    assert!(matches!(
+        c.observe(&job()).await.unwrap(),
+        Observed::Observations(_)
+    ));
+    assert_eq!(s.calls.load(Ordering::SeqCst), 2);
+    // The retry restates the schema.
+    let body = s.last_body.lock().unwrap().clone();
+    assert!(body["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Your previous reply used tags"));
+
+    let (base, s) = stub(vec![(200, "nope")], Duration::ZERO).await;
+    let c = compressor(&base, Duration::from_secs(5));
+    assert!(matches!(
+        c.observe(&job()).await,
+        Err(ProviderError::BadOutput(_))
+    ));
+    assert_eq!(s.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn openai_skip_and_summary() {
+    let (base, _) = stub(
+        vec![(200, "<skip_summary reason=\"noise\" />")],
+        Duration::ZERO,
+    )
+    .await;
+    let c = compressor(&base, Duration::from_secs(5));
+    assert_eq!(
+        c.observe(&job()).await.unwrap(),
+        Observed::Skipped(Some("noise".into()))
+    );
+
+    let (base, _) = stub(vec![(200, GOOD_SUMMARY)], Duration::ZERO).await;
+    let c = compressor(&base, Duration::from_secs(5));
+    match c.summarize(&SummaryJob::default()).await.unwrap() {
+        Summarized::Summary(s) => assert_eq!(s.completed.as_deref(), Some("Login fixed")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn openai_errors() {
+    let (base, _) = stub(vec![(429, "slow down")], Duration::ZERO).await;
+    assert!(matches!(
+        compressor(&base, Duration::from_secs(5))
+            .observe(&job())
+            .await,
+        Err(ProviderError::RateLimited { .. })
+    ));
+    let (base, _) = stub(vec![(401, "bad key")], Duration::ZERO).await;
+    assert!(matches!(
+        compressor(&base, Duration::from_secs(5))
+            .observe(&job())
+            .await,
+        Err(ProviderError::Auth(_))
+    ));
+    let (base, _) = stub(vec![(200, GOOD_OBS)], Duration::from_secs(3)).await;
+    assert!(matches!(
+        compressor(&base, Duration::from_millis(300))
+            .observe(&job())
+            .await,
+        Err(ProviderError::Timeout)
+    ));
+    // Nothing listens on port 9 of localhost.
+    assert!(matches!(
+        compressor("http://127.0.0.1:9/v1", Duration::from_secs(5))
+            .observe(&job())
+            .await,
+        Err(ProviderError::Unavailable(_))
+    ));
+}
+
+#[cfg(unix)]
+fn stub_script(dir: &std::path::Path, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("claude-stub");
+    std::fs::write(&path, format!("#!/bin/sh\ncat > \"$(dirname \"$0\")/stdin.txt\"\necho \"$@\" > \"$(dirname \"$0\")/args.txt\"\necho \"$CMR_INTERNAL\" > \"$(dirname \"$0\")/env.txt\"\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.display().to_string()
+}
+
+#[cfg(unix)]
+fn cli(command: String, timeout: Duration) -> ModelCompressor<ClaudeCli> {
+    let pc = ProviderConfig {
+        kind: "claude-cli".into(),
+        command: Some(command),
+        model: Some("haiku".into()),
+        ..Default::default()
+    };
+    ModelCompressor {
+        model: ClaudeCli::new("claude", &pc, timeout),
+        mode: Mode::code(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_stub_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let reply =
+        serde_json::to_string(&json!({"type": "result", "is_error": false, "result": GOOD_OBS}))
+            .unwrap();
+    let script = stub_script(dir.path(), &format!("cat <<'EOF'\n{reply}\nEOF"));
+    let c = cli(script, Duration::from_secs(10));
+    assert!(matches!(
+        c.observe(&job()).await.unwrap(),
+        Observed::Observations(_)
+    ));
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert!(args.contains("-p --output-format json --model haiku"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("env.txt"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    let stdin = std::fs::read_to_string(dir.path().join("stdin.txt")).unwrap();
+    assert!(stdin.contains("<what_happened>Edit</what_happened>"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_stub_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = stub_script(
+        dir.path(),
+        "echo '{\"is_error\": true, \"result\": \"Claude AI usage limit reached\"}'; exit 1",
+    );
+    assert!(matches!(
+        cli(script, Duration::from_secs(10)).observe(&job()).await,
+        Err(ProviderError::Quota(_))
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let script = stub_script(dir.path(), "sleep 30");
+    let t = std::time::Instant::now();
+    assert!(matches!(
+        cli(script, Duration::from_millis(500))
+            .observe(&job())
+            .await,
+        Err(ProviderError::Timeout)
+    ));
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(matches!(
+        cli("/nonexistent/claude".into(), Duration::from_secs(1))
+            .observe(&job())
+            .await,
+        Err(ProviderError::Unavailable(_))
+    ));
+}
+
+#[test]
+fn chain_skips_missing_claude() {
+    let mut cfg = cmr_core::Config::default();
+    cfg.provider.named.insert(
+        "claude".into(),
+        ProviderConfig {
+            command: Some("/nonexistent/claude".into()),
+            ..Default::default()
+        },
+    );
+    let chain = cmr_providers::build_chain(&cfg, &Mode::code());
+    let names: Vec<_> = chain.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, vec!["none"]);
+    assert!(chain.notes[0].contains("not found"));
+}
