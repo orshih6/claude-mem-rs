@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod commands;
+mod install;
 
 use clap::{Parser, Subcommand};
 use cmr_core::paths::DataDir;
@@ -151,6 +152,53 @@ enum Cmd {
     Models {
         #[command(subcommand)]
         cmd: ModelsCmd,
+    },
+    /// Import memory from another tool. Never changes the source.
+    Import {
+        #[command(subcommand)]
+        from: ImportCmd,
+    },
+    /// Copy the database to a file (a consistent snapshot, mode 0600).
+    Backup {
+        /// Where to write it (default: <data>/backups/memory-<time>.db).
+        file: Option<PathBuf>,
+    },
+    /// Print the viewer's link (with its token) and open it in a browser.
+    Viewer {
+        /// Only print the link.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Register cmr as a Claude Code plugin in a config directory.
+    Install {
+        /// Claude Code's config directory, usually ~/.claude (or
+        /// $CLAUDE_CONFIG_DIR). Only files under it are written.
+        #[arg(long)]
+        config_dir: PathBuf,
+        /// Print the plugin files instead of writing anything.
+        #[arg(long)]
+        print: bool,
+    },
+    /// Remove the plugin from a config directory. Memory is kept unless
+    /// --purge is given.
+    Uninstall {
+        #[arg(long)]
+        config_dir: PathBuf,
+        /// Also stop the worker and delete the data directory.
+        #[arg(long)]
+        purge: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportCmd {
+    /// A claude-mem database: its data directory (holding claude-mem.db) or
+    /// the .db file. Safe to run twice.
+    ClaudeMem {
+        path: PathBuf,
+        /// Report what would be imported, write nothing.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -316,6 +364,20 @@ fn main() -> ExitCode {
             }
             DeleteCmd::All { yes } => commands::delete(data, DeleteTarget::All, yes),
         }),
+        Cmd::Import {
+            from: ImportCmd::ClaudeMem { path, dry_run },
+        } => result(commands::import_claude_mem(data, &path, dry_run)),
+        Cmd::Backup { file } => result(commands::backup(data, file)),
+        Cmd::Viewer { no_open } => result(commands::viewer(data, no_open)),
+        Cmd::Install { config_dir, print } => result(install::install(
+            &data,
+            cli.data_dir.is_some(),
+            &config_dir,
+            print,
+        )),
+        Cmd::Uninstall { config_dir, purge } => {
+            result(install::uninstall(data, &config_dir, purge))
+        }
         Cmd::Models { cmd } => result(match cmd {
             ModelsCmd::List => commands::models_list(data),
             ModelsCmd::Fetch { name } => commands::models_fetch(data, name),
@@ -385,6 +447,20 @@ fn hook(data: DataDir, agent: &str, event: &str) {
             return;
         }
     };
+    // Remote mode: the event goes to the shared server, nothing is stored
+    // here.
+    match cmr_core::runtime::RemoteWorker::from_config(&env.config) {
+        Ok(Some(remote)) => {
+            emit(&cmr_hooks::remote::run(&env, &remote, kind, &stdin));
+            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            cmr_core::paths::append_log(&data.hook_log_path(), &format!("worker.url: {e}"));
+            emit(&cmr_hooks::noop_output(Some(kind)));
+            return;
+        }
+    }
     let r = cmr_hooks::run(&env, kind, &stdin);
     emit(&r.output);
     if r.queued {

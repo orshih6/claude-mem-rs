@@ -1,0 +1,8 @@
+{
+  "name": "cmr",
+  "version": "0.1.0",
+  "description": "Memory across Claude Code sessions: the next session starts where the last one left off. Self-hosted and free; a Rust rewrite of claude-mem.",
+  "author": { "name": "claude-mem-rs contributors" },
+  "license": "Apache-2.0",
+  "keywords": ["memory", "claude-code", "mcp", "self-hosted"]
+}

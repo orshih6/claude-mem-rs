@@ -40,7 +40,73 @@ pub fn mcp(data: DataDir) -> Result<(), String> {
     let ctx = ToolContext::load(data, cwd()?)?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
+    if let Some(remote) = cmr_core::runtime::RemoteWorker::from_config(&ctx.config)? {
+        return mcp_remote(&ctx, &remote, stdin.lock(), stdout.lock());
+    }
     cmr_mcp::serve(&ctx, stdin.lock(), stdout.lock()).map_err(err)
+}
+
+/// Remote mode: `tools/call` goes to the shared worker with this
+/// checkout's project; the arguments are cleaned (tags, secrets) here
+/// first. Everything else is answered locally.
+fn mcp_remote(
+    ctx: &ToolContext,
+    remote: &cmr_core::runtime::RemoteWorker,
+    input: impl BufRead,
+    mut output: impl std::io::Write,
+) -> Result<(), String> {
+    let project = ctx.checkout();
+    let project = json!({
+        "primary": project.primary,
+        "all": project.all,
+        "root": project.root.display().to_string(),
+    });
+    for line in input.lines() {
+        let line = line.map_err(err)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let msg: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => {
+                let e = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "Parse error"}});
+                writeln!(output, "{e}").map_err(err)?;
+                output.flush().map_err(err)?;
+                continue;
+            }
+        };
+        let response = if msg["method"] == "tools/call" {
+            let mut msg = msg.clone();
+            if let Some(args) = msg.pointer_mut("/params/arguments") {
+                *args = ctx.redactor.clean_json(args);
+            }
+            let body = json!({
+                "cwd": ctx.cwd.display().to_string(),
+                "project": project,
+                "message": msg,
+            })
+            .to_string();
+            match remote.request("POST", "/api/v1/mcp", Some(&body), Duration::from_secs(60)) {
+                Ok((200, text)) => serde_json::from_str::<Value>(&text).ok(),
+                Ok((204, _)) => None,
+                Ok((code, text)) => Some(json!({
+                    "jsonrpc": "2.0", "id": msg["id"],
+                    "error": {"code": -32603, "message": format!("remote worker: HTTP {code}: {}", text.chars().take(200).collect::<String>())}
+                })),
+                Err(e) => Some(json!({
+                    "jsonrpc": "2.0", "id": msg["id"],
+                    "error": {"code": -32603, "message": format!("remote worker unreachable: {e}")}
+                })),
+            }
+        } else {
+            cmr_mcp::handle(ctx, &msg)
+        };
+        if let Some(r) = response {
+            writeln!(output, "{r}").map_err(err)?;
+            output.flush().map_err(err)?;
+        }
+    }
+    Ok(())
 }
 
 pub struct SearchArgs {
@@ -578,4 +644,189 @@ pub fn worker_logs(data: DataDir, lines: usize, follow: bool) -> Result<(), Stri
             Err(e) => return Err(err(e)),
         }
     }
+}
+
+pub fn import_claude_mem(
+    data: DataDir,
+    path: &std::path::Path,
+    dry_run: bool,
+) -> Result<(), String> {
+    let mut store = open(&data)?;
+    let r = cmr_import::import(&mut store, path, &cmr_import::Options { dry_run }).map_err(err)?;
+    println!(
+        "{} {} (claude-mem schema {})",
+        if dry_run {
+            "would import from"
+        } else {
+            "imported from"
+        },
+        r.source.display(),
+        r.source_schema
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    );
+    for (table, c) in &r.tables {
+        println!(
+            "  {table}: {} new, {} already here{}",
+            c.imported,
+            c.existing,
+            if c.skipped > 0 {
+                format!(", {} skipped", c.skipped)
+            } else {
+                String::new()
+            }
+        );
+    }
+    if r.placeholder_sessions > 0 {
+        println!(
+            "  {} placeholder session(s) for records whose session row was missing",
+            r.placeholder_sessions
+        );
+    }
+    for n in &r.notes {
+        println!("  note: {n}");
+    }
+    let dir = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+    };
+    let settings = cmr_import::settings_suggestions(&dir);
+    if !settings.is_empty() {
+        println!("claude-mem settings that differ from cmr's defaults; to keep them, run:");
+        for s in settings {
+            println!("  {s}");
+        }
+    }
+    if !dry_run && r.imported_total() > 0 && worker_is_running(&data) {
+        // The worker adds vectors for the new records when a model is set up.
+        cmr_core::runtime::nudge_worker(&data);
+    }
+    Ok(())
+}
+
+pub fn backup(data: DataDir, file: Option<PathBuf>) -> Result<(), String> {
+    let store = open(&data)?;
+    let path = match file {
+        Some(f) => f,
+        None => {
+            let dir = data.root().join("backups");
+            std::fs::create_dir_all(&dir).map_err(err)?;
+            let stamp = chrono_stamp();
+            dir.join(format!("memory-{stamp}.db"))
+        }
+    };
+    if path.exists() {
+        return Err(format!("{} already exists", path.display()));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(err)?;
+    }
+    // VACUUM INTO writes a consistent, compacted copy while others read and write.
+    store
+        .connection()
+        .execute("VACUUM INTO ?1", [path.display().to_string()])
+        .map_err(err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(err)?;
+    }
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    println!("wrote {} ({} KB)", path.display(), size / 1024);
+    Ok(())
+}
+
+/// `2026-12-03T10:00:00.000Z`.
+pub fn iso_utc(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let rem = secs.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+        ms.rem_euclid(1000)
+    )
+}
+
+fn chrono_stamp() -> String {
+    // UTC, sortable, no colons (works as a file name everywhere).
+    let ms = now_ms();
+    let secs = ms / 1000;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}{m:02}{d:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Days since 1970-01-01 to (year, month, day), proleptic Gregorian.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// The viewer's link. Starts the worker if none runs (the viewer is served
+/// by it).
+pub fn viewer(data: DataDir, no_open: bool) -> Result<(), String> {
+    let cfg = Config::load(&data).map_err(err)?.0;
+    if let Some(remote) = cmr_core::runtime::RemoteWorker::from_config(&cfg)? {
+        let base = remote.base.clone();
+        println!(
+            "http://{}:{}{base}/?token={}",
+            remote.host, remote.port, remote.token
+        );
+        return Ok(());
+    }
+    if !worker_is_running(&data) {
+        let exe = std::env::current_exe().map_err(err)?;
+        cmr_hooks::spawn_worker(&data, &exe).map_err(err)?;
+    }
+    let mut info = None;
+    for _ in 0..50 {
+        if worker_is_running(&data) {
+            info = cmr_core::runtime::WorkerInfo::read(&data);
+            if info.is_some() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let info = info.ok_or("the worker did not start; see `cmr worker logs`")?;
+    let token = data.token().map_err(err)?;
+    let host = match info.connect_host().as_str() {
+        "::1" => "[::1]".to_string(),
+        h => h.to_string(),
+    };
+    let url = format!("http://{host}:{}/?token={token}", info.port);
+    println!("{url}");
+    println!("The link holds the viewer's token: do not share it.");
+    if !no_open {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(opener)
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    Ok(())
 }

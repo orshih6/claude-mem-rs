@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "cmr": {
+      "type": "stdio",
+      "command": "cmr",
+      "args": ["mcp"]
+    }
+  }
+}

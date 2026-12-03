@@ -1,0 +1,15 @@
+{
+  "name": "cmr",
+  "owner": { "name": "claude-mem-rs contributors" },
+  "metadata": {
+    "description": "cmr: memory across Claude Code sessions, self-hosted and free."
+  },
+  "plugins": [
+    {
+      "name": "cmr",
+      "version": "0.1.0",
+      "source": "./crates/cmr/plugin",
+      "description": "Memory across Claude Code sessions: hooks, the cmr MCP server and the mem-search skill. Needs the cmr binary on PATH."
+    }
+  ]
+}

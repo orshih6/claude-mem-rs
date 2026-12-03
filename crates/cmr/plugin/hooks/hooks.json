@@ -1,0 +1,65 @@
+{
+  "description": "cmr memory hooks. Each one runs `cmr hook claude-code <event>`, always prints valid JSON and exits 0.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          { "type": "command", "command": "cmr hook claude-code SessionStart", "timeout": 60 }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "cmr hook claude-code UserPromptSubmit", "timeout": 15 }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Read",
+        "hooks": [
+          { "type": "command", "command": "cmr hook claude-code PreToolUse", "timeout": 15 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "cmr hook claude-code PostToolUse", "timeout": 120, "async": true }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "cmr hook claude-code PostToolUseFailure", "timeout": 120, "async": true }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "cmr hook claude-code Stop", "timeout": 120, "async": true }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          { "type": "command", "command": "cmr hook claude-code SubagentStop", "timeout": 30, "async": true }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          { "type": "command", "command": "cmr hook claude-code SessionEnd", "timeout": 30, "async": true }
+        ]
+      }
+    ]
+  }
+}
