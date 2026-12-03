@@ -367,7 +367,7 @@ event JSON for scripts.
 | Chroma via `uvx` | Downloads Python packages and an ONNX model on first use | **On** | `src/services/sync/ChromaMcpManager.ts:131-194` | **Change**: in-process vectors; the model is fetched only by `cmr models fetch`. |
 | Bun and uv bootstrap | Installer downloads them | At install | `src/npx-cli/install/setup-runtime.ts` | **Drop** (one binary). |
 | tree-sitter CLI download | For smart_* tools and the read gate | On demand | `src/services/smart-file-read/` | **Drop**. |
-| Default observer | Claude Agent SDK on the user's login, or API keys | Required | `src/services/worker/ClaudeProvider.ts` | **Change**: default `none`; local endpoints or `claude -p` by choice. |
+| Default observer | Claude Agent SDK on the user's login, or API keys | Required | `src/services/worker/ClaudeProvider.ts` | **Change**: default chain `claude -p` then `none` (owner decision 8.2); local endpoints by choice; `none` always works. |
 | GitHub stars in the viewer | Browser call to `api.github.com` | On | `useGitHubStars.ts` | **Drop.** |
 | Telegram, Notion, Photon | Outbound notifications and a paid iMessage line | Opt-in | `TelegramNotifier.ts`, `NotionExporter.ts`, `src/integrations/imessage-observer/` | **Drop.** |
 | Licence keys | None found | | | Nothing to drop. |
@@ -473,7 +473,7 @@ other. Layout:
   worker.lock                advisory lock, held by the running worker
   worker.json                pid, port, version, start time
   token                      API token, mode 0600
-  logs/worker.log            rotated by size, 3 files kept
+  logs/worker.log            rotated at 5 MB, one old file kept (4.10)
   modes/                     user modes (code is built in)
   models/<name>/             embedding model, only after `models fetch`
   backups/                   `backup` output
@@ -1004,6 +1004,207 @@ CLI on a temporary data directory (`crates/cmr/tests/cli.rs`). The shared
 fixture is `common::filled(embedder)`: the scripted session of step 2
 through the real hooks and worker, with raw tool events on.
 
+### 4.10 Step 4 as built
+
+Step 4 follows 4.1, 4.6, 4.7 and section 7. Departures and settled
+details:
+
+**Crates.** `cmr-import` (the importer) and `cmr-viewer` (the page and the
+JSON it reads, tested without a server) as planned. The worker serves the
+viewer; the binary gains `import`, `backup`, `viewer`, `install`,
+`uninstall`, `merge-project` and `worker health`.
+
+**Viewer.** One page of plain HTML, CSS and JS (`crates/cmr-viewer/assets/`,
+embedded with `include_str!`, no build step): live feed, sessions and a
+session's records, one record, search, context preview, queue and provider
+health, read-only settings, worker log. Record text is always set as text,
+never as HTML, and a Content-Security-Policy allows only the worker's own
+origin. Routes: `/` (the page), `/assets/*`, `/stream` (server-sent
+events), `/api/v1/viewer/*` (JSON), and the existing `/api/v1/status`.
+Settled details:
+
+- **Login by link.** `cmr viewer` prints `http://127.0.0.1:<port>/?token=...`.
+  `/?token=` checks the token, sets it as an `HttpOnly`, `SameSite=Strict`
+  cookie and redirects to `/`, so the token leaves the address bar and the
+  history. Every route except `/api/health` still needs the token, as a
+  bearer token or as that cookie (`/` without it answers 401 with a page
+  that says how to get in, and no data).
+- **Browser checks change** from step 2's "Origin must be the worker's
+  loopback address": an `Origin` header must equal the origin the request
+  was made to (its `Host`), and on a loopback bind the `Host` must be a
+  loopback name (`127.0.0.1`, `localhost`, `[::1]`), which stops DNS
+  rebinding. The old rule refused the viewer of a Docker server reached at
+  its LAN name.
+- **The stream** checks the database once a second for new rows, so it
+  shows records written by hooks in other processes as well as by the
+  worker. Event names follow claude-mem's (`new_observation`,
+  `new_summary`, `new_prompt`, `processing_status`). An open stream keeps
+  the worker from its idle exit (3.2).
+- The viewer writes one thing: retrying failed queue items. Deletes and
+  settings stay in the CLI and the config file (3.3: read-only settings).
+- claude-mem's REST paths for data and search (`/api/search`,
+  `/api/observations`, ...) are not built: the viewer has its own routes,
+  the MCP server reads SQLite, and remote clients use the two routes below.
+
+**Remote mode** (`worker.url`, for the Docker server), finishing 4.6:
+
+- Only `http://`. TLS in the hook would add a TLS stack to every hook
+  run; the docs say to use a private network or an SSH tunnel.
+- The token comes from the env variable `worker.token_env` names.
+- A hook sends `{"event", "payload"}` to `POST /api/v1/events` and prints
+  the server's answer. Before sending, the laptop strips tags and redacts
+  the prompt, tool input and output and the last assistant message
+  (the invariant "in the hook process, before anything is stored or
+  sent" holds), drops excluded projects, reads the last assistant message
+  from the local transcript, and adds `cmr_remote`: the project named from
+  the local checkout and the sizes of local files for the PreToolUse
+  timeline. The server runs the same handler and trusts these hints only
+  from a caller with the token. `GET /api/context/inject` is not used by
+  hooks: SessionStart through `/api/v1/events` gives the same output.
+- `cmr mcp` answers `initialize` and `tools/list` itself and sends
+  `tools/call` to the new `POST /api/v1/mcp` with the checkout's project;
+  arguments are cleaned first. The worker loads the query embedder once,
+  on first use.
+- Any failure (server down, wrong token) gives the no-op envelope at once
+  and a line in `logs/hooks.log`; the event is not kept, as the laptop has
+  no store.
+- The CLI reaches a worker on a non-loopback bind with the operator's
+  token (`worker.token_env`) instead of the token file.
+
+**Plugin and install.** The plugin template is in `crates/cmr/plugin/`
+(inside the crate, so it ships with it): `.claude-plugin/plugin.json`,
+`hooks/hooks.json`, `.mcp.json`, `skills/mem-search/SKILL.md` and a README.
+The repository's `.claude-plugin/marketplace.json` points at it, for
+Claude Code's own plugin manager (that copy calls `cmr` from PATH).
+
+- **Change**: `cmr install --config-dir <dir> [--print]` instead of
+  `install claude-code [--print]`. The config directory is a required
+  argument, so nothing is ever written into a default location by
+  accident (and tests can only ever name a temporary one).
+- It writes the plugin with `cmr` replaced by this binary's absolute path
+  (and `--data-dir` when one was given or `CMR_DATA_DIR` is set), and
+  registers it as claude-mem's installer does
+  (`src/npx-cli/commands/install.ts`): a marketplace directory
+  (`plugins/marketplaces/cmr`, source type `directory`), a copy in
+  `plugins/cache/cmr/cmr/<version>`, entries in
+  `plugins/known_marketplaces.json` and `plugins/installed_plugins.json`,
+  and `enabledPlugins["cmr@cmr"]` in `settings.json`. Other keys are kept;
+  a JSON file that does not parse stops the install before anything is
+  written. Checked once by hand with Claude Code 2.1.335 under a
+  temporary HOME and config directory: `claude plugin list` shows
+  `cmr@cmr` enabled, `claude plugin validate` lists the 8 hooks, the MCP
+  server and the skill, and `claude mcp list` connects to the server. No
+  model was called.
+- Hooks: the same events as claude-mem (3.1) minus Setup and the
+  separate `start` and `ensure-launcher` hooks. **Change**: the PreToolUse
+  matcher is `Read` only. Our file timeline reads `file_path`, which
+  `Bash`, `Grep` and `Glob` do not have, and the memory-folder inject that
+  needed them is dropped (3.1). PostToolUse, Stop, SubagentStop and
+  SessionEnd are `async`, as in claude-mem.
+- Skills: only `mem-search`, rewritten for cmr's tools. The original's
+  other 28 skills are unrelated to memory (release, standup, slides, ...)
+  or use dropped features (knowledge agents, cloud sync).
+- `cmr uninstall --config-dir <dir>` removes only what install wrote and
+  keeps memory. `--purge` also stops the worker and deletes the data
+  directory, and only one that looks like cmr's (it holds `memory.db`,
+  `config.toml`, `token` or `worker.lock`).
+
+**Importer** (`crates/cmr-import`), following `import_map.rs`:
+
+- **Change**: the path is required (`cmr import claude-mem <dir or .db>`);
+  it never defaults to `~/.claude-mem`.
+- Read-only: a rollback-journal database is opened read-only; a WAL
+  database (claude-mem's normal mode) is copied with its `-wal` file to a
+  temporary directory, because SQLite creates `-wal` and `-shm` next to a
+  WAL database even for a read-only reader. Tested by hashing the source
+  directory before and after.
+- One transaction (or none with `--dry-run`). Natural keys make it safe
+  to run twice: sessions on (platform, content session id), observations
+  on (session, content hash), summaries on (session, time, turn),
+  prompts on (session, turn), tool uses on (session, tool_use_id), legacy
+  rows on (table, primary key).
+- A session cmr already captured (same Claude Code session id) is joined:
+  claude-mem's rows go under cmr's memory session id. A claude-mem session
+  with no memory session id gets `cm-<platform>-<content id>`. An
+  observation whose session row is missing gets a placeholder session
+  (platform `claude-mem-import`), so nothing is lost.
+- Unmapped columns go to `extra` as JSON with `"source": "claude-mem"` and
+  the source row's id as `claude_mem_id`. `observation_files` is rebuilt
+  from the file lists; FTS follows through the triggers and is checked
+  with an integrity check at the end. Nothing is queued: imported records
+  are already compressed. The worker adds vectors later.
+- Settings: claude-mem's `settings.json`, if present, is read and the keys
+  with a cmr equivalent that differ from cmr's defaults are printed as
+  `cmr config set` commands. Nothing is written to `config.toml`.
+- The fixture is built by claude-mem's own `SessionStore` and
+  `SessionSearch` under a temporary HOME, with Bun
+  (`scripts/fixtures/make-claude-mem-fixture.sh`), and committed as a
+  `sqlite3 .dump` (`crates/cmr-import/tests/fixtures/`), so the tests need
+  no Bun.
+
+**Other commands.** `backup [<file>]` uses `VACUUM INTO` (a consistent,
+compacted copy while others read and write), mode 0600, never overwrites.
+`merge-project FROM INTO` exposes the existing project merge (3.15).
+`worker health` exits 1 when `/api/health` does not answer, for the
+container health check.
+
+**Docker.** A two-stage build: `rust:1-alpine` builds a static musl
+binary; the image is `scratch` with that binary, LICENSE and NOTICE, user
+65532, `/data` as a volume, configuration by `ENV` (`CMR_WORKER_BIND=0.0.0.0`,
+port 37777, no idle exit, no autostart, `CMR_WORKER_TOKEN_ENV=CMR_TOKEN`).
+With no token it refuses to start (step 2 rule). `docker-compose.yml` adds
+a read-only root file system, a `/tmp` tmpfs, all capabilities dropped and
+a commented Ollama service. The same configuration is tested without
+Docker in `crates/cmr/tests/remote.rs`. Docker was not running on the
+machine where step 4 was built, so `docker build` was not run here; CI
+builds the image and checks that it refuses to start without a token and
+answers with one.
+
+**CI** (`.github/workflows/ci.yml`): fmt, clippy and tests (the
+end-to-end test included) on Linux and macOS; `cargo check` on the minimum
+Rust version; the Docker build. Parity replays are not in CI because no
+recordings were made (below). **Release** (`release.yml`): on a `v*` tag,
+binaries for Linux x86_64 and aarch64 (static, musl) and macOS aarch64 and
+x86_64, as tarballs with SHA-256 files, attached to a draft GitHub release.
+
+**Rust version.** `rust-version` is 1.95, not 1.89: the locked tract
+crates need it (through `parking_lot` 0.13). Our own code needs 1.89.
+
+**Release profile**: `strip`, fat LTO, one codegen unit. Panics stay
+`unwind`, because hooks catch them and still print an envelope.
+
+**End to end.** `crates/cmr/tests/e2e.rs`, run by `cargo test` and by
+`scripts/e2e.sh`. It is a Rust test, not a shell script, so it needs only
+the Rust toolchain (it speaks HTTP and JSON-RPC itself). It installs into a
+temporary config directory and runs the scripted session by executing the
+installed hook commands through `/bin/sh -c`, as Claude Code does, then
+searches through the installed MCP server and the CLI, opens the viewer's
+API through the link `cmr viewer` prints, imports the claude-mem fixture
+twice, uninstalls, purges, and checks that no worker process, no file in
+HOME other than Claude Code's own three JSON files (with no mention of
+cmr), no `cmr*` entry in the system temporary directory and no change to
+the real `~/.cmr` is left. It uses no config file, so it also checks that
+the default chain falls back to `none` when `claude` is not on PATH.
+
+The e2e test uses the `none` provider only; the stub OpenAI-compatible
+server path of section 6 is covered by `crates/cmr/tests/session.rs`.
+
+**Corrections to the plan.** Logs rotate at 5 MB with one old file kept
+(4.3 said three files). `hooks.log` rotated this way since step 2;
+`worker.log` was never rotated, and now is each time a worker starts
+(the worker writes it through stdout and stderr, and exits when idle). A
+container worker logs to the container's output instead.
+
+**Measurements** (README, "Measurements"; `scripts/measure.sh`, release
+build, Apple M-series): binary 24.0 MiB; worker idle 14.8 MiB resident with 200 observations and no model; hooks 5.0 ms (PreToolUse) to 10.2 ms (PostToolUse) per call, whole process, mean of 100. Both targets of improvement 14 (30 MB, 30 ms) are met. claude-mem was not benchmarked:
+running its hooks starts its worker with telemetry on by default.
+
+**Parity.** rust-anything was not used in step 4 either. Bun is installed
+on this machine and was used to build the importer's fixture with
+claude-mem's own storage code, which runs no worker. Recording hooks and
+the worker still needs rust-anything's sandbox to keep claude-mem's
+telemetry and worker from running, and it is not available here.
+
 ## 5. Improvements over claude-mem
 
 Each one is a stated change in behaviour.
@@ -1011,7 +1212,7 @@ Each one is a stated change in behaviour.
 | # | Improvement | Reason |
 |---|---|---|
 | 1 | No telemetry, no auto-update, no hosted gateway, no cloud sync, no promotions | Goal 1. claude-mem sends telemetry by default (`src/services/telemetry/consent.ts:46-60`) and auto-updates by default (`SettingsDefaultsManager.ts:919`). |
-| 2 | Works with no LLM (`none` provider, the default) | Goal 1: nothing to pay for or set up. claude-mem needs a provider (`src/services/worker/provider-dispatch.ts`). |
+| 2 | Works with no LLM (`none` provider, the fallback of the default chain) | Goal 1: nothing to pay for or set up. claude-mem needs a provider (`src/services/worker/provider-dispatch.ts`). |
 | 3 | Local vectors in SQLite; keyword search with no model | No Python, `uvx` or Chroma process (`ChromaMcpManager.ts`), no download unless asked. |
 | 4 | One static binary | No Bun, Node or npm at run time; no installer that downloads runtimes. |
 | 5 | Durable, bounded queue | claude-mem drops every event that arrives while the worker is down or busy past 5 minutes, and everything buffered on a crash (`observer-lifecycle.md`). Ours keeps them, with attempt and age limits so an outage never turns into an unbounded LLM backlog. |
@@ -1023,7 +1224,7 @@ Each one is a stated change in behaviour.
 | 11 | One TOML config with only real settings | claude-mem writes about 300 keys to `settings.json` on first run. |
 | 12 | Explicit schema migrations, refusal of a newer database | claude-mem's constructor runs about 60 idempotent `ensure*` steps on every start. |
 | 13 | Prompts are FTS-searchable | claude-mem searches prompts with LIKE (`SessionSearch.ts`). |
-| 14 | Lower memory and start-up | Target: worker under 30 MB resident without the embedding model, hooks under 30 ms. Checked by a benchmark in step 4 against claude-mem under the same conditions. |
+| 14 | Lower memory and start-up | Target: worker under 30 MB resident without the embedding model, hooks under 30 ms. Measured in step 4 (4.10, `scripts/measure.sh`): both met. claude-mem was not benchmarked (4.10). |
 | 15 | Real tests for the cost and crash rules | Queue recovery after a real process abort is tested (`crates/cmr-storage/tests/queue.rs`). |
 | 16 | Deletes really delete | Rows, FTS entries, vectors and `kv` marks go together; `secure_delete`, and after a project or full delete `VACUUM` and a WAL checkpoint, so the text is gone from disk (4.9). |
 | 17 | Filters that apply | A concept or type filter no longer returns unfiltered summaries and prompts (4.9). |

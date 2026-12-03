@@ -80,5 +80,13 @@ change and drop decision, and the plan for each step.
 - `crates/cmr-worker`: queue runners, embeddings, HTTP API.
 - `crates/cmr-search`: keyword, vector and hybrid search, the local model.
 - `crates/cmr-mcp`: the stdio MCP server.
-- `crates/cmr`: the `cmr` binary.
+- `crates/cmr-import`: the claude-mem importer (read-only on the source).
+- `crates/cmr-viewer`: the web viewer's page and JSON.
+- `crates/cmr`: the `cmr` binary; `crates/cmr/plugin/` is the Claude Code
+  plugin template. `crates/cmr/tests/e2e.rs` is the end-to-end test
+  (`scripts/e2e.sh`).
+- `scripts/fixtures/`: builds the importer's fixture with claude-mem's own
+  code (needs Bun and the clone in `.reference/`).
+- `Dockerfile`, `docker-compose.yml`, `.github/workflows/`: the server
+  image, CI and release builds.
 - `docs/DESIGN.md`: the design and the plan for steps 2 to 4.
