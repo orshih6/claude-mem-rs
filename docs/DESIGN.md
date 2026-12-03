@@ -1238,8 +1238,10 @@ searches through the installed MCP server and the CLI, opens the viewer's
 API through the link `cmr viewer` prints, imports the claude-mem fixture
 twice, uninstalls, purges, and checks that no worker process, no file in
 HOME other than Claude Code's own three JSON files (with no mention of
-cmr), no `cmr*` entry in the system temporary directory and no change to
-the real `~/.cmr` is left. It uses no config file, so it also checks that
+cmr), no entry at all in the temporary directory its child processes
+use (their own `TMPDIR`, compared before and after; step 5, it used to
+look only at `cmr*` names), no new `cmr*` entry in the shared system
+temporary directory and no change to the real `~/.cmr` is left. It uses no config file, so it also checks that
 the default chain falls back to `none` when `claude` is not on PATH.
 
 The e2e test uses the `none` provider only; the stub OpenAI-compatible

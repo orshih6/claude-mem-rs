@@ -11,8 +11,11 @@
 //! 5. imports a claude-mem database built by claude-mem's own code;
 //! 6. uninstalls (memory kept), then uninstalls with `--purge`;
 //! 7. checks that nothing is left: no worker process, nothing in the
-//!    config directory, nothing in HOME, nothing new in the system
-//!    temporary directory, and the real `~/.cmr` untouched.
+//!    config directory, nothing in HOME, no entry at all left in the
+//!    temporary directory every child process uses (`TMPDIR`, its own
+//!    empty directory, compared before and after), nothing new named
+//!    `cmr*` in the system temporary directory, and the real `~/.cmr`
+//!    untouched.
 //!
 //! Needs only the Rust toolchain: HTTP and JSON-RPC are spoken here.
 
@@ -35,6 +38,8 @@ struct World {
     data: PathBuf,
     project: PathBuf,
     transcript: PathBuf,
+    /// `TMPDIR` of every child process.
+    tmp: PathBuf,
 }
 
 impl World {
@@ -47,7 +52,10 @@ impl World {
         std::fs::create_dir_all(project.join("src")).unwrap();
         std::fs::write(project.join("src/login.rs"), "// login\n".repeat(300)).unwrap();
         std::fs::create_dir_all(&config).unwrap();
+        let tmp = root.path().join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
         World {
+            tmp,
             data: home.join(".cmr"),
             transcript: root.path().join("transcript.jsonl"),
             _root: root,
@@ -63,6 +71,10 @@ impl World {
             .env("CLAUDE_CONFIG_DIR", &self.config)
             .env("PATH", "/usr/bin:/bin")
             .env("TZ", "UTC")
+            // std::env::temp_dir() and mktemp follow TMPDIR, so every
+            // temporary file a child makes lands where the test can see
+            // all of it.
+            .env("TMPDIR", &self.tmp)
             .current_dir(&self.project);
     }
 
@@ -139,12 +151,22 @@ fn files_under(root: &Path) -> BTreeSet<String> {
     out
 }
 
-fn tmp_entries() -> BTreeSet<String> {
-    std::fs::read_dir(std::env::temp_dir())
+/// Every entry of a directory, by name.
+fn entries(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect()
+}
+
+/// Entries of the system temporary directory named like ours. Other
+/// processes on the machine use that directory too, so only these can be
+/// compared there; the full comparison is on the children's own TMPDIR.
+fn system_tmp_cmr_entries() -> BTreeSet<String> {
+    entries(&std::env::temp_dir())
+        .into_iter()
         .filter(|n| n.starts_with("cmr"))
         .collect()
 }
@@ -188,7 +210,7 @@ fn end_to_end() {
             .ok()
             .map(|m| (m.len(), m.modified().ok()))
     });
-    let tmp_before = tmp_entries();
+    let system_tmp_before = system_tmp_cmr_entries();
     // The default chain is ["claude", "none"]; with no `claude` on this
     // PATH it must fall back to `none`. Never run a real `claude`.
     assert!(
@@ -197,6 +219,7 @@ fn end_to_end() {
     );
 
     let w = World::new();
+    let tmp_before = entries(&w.tmp);
 
     // 1. Install.
     let out = w.cmr(&["install", "--config-dir", w.config.to_str().unwrap()]);
@@ -413,9 +436,14 @@ fn end_to_end() {
         assert!(!text.contains("cmr"), "{f} still names cmr: {text}");
     }
     assert_eq!(
-        tmp_entries(),
+        entries(&w.tmp),
         tmp_before,
-        "files left in the system temp dir"
+        "entries left in the children's temporary directory"
+    );
+    assert_eq!(
+        system_tmp_cmr_entries(),
+        system_tmp_before,
+        "cmr entries left in the system temp dir"
     );
     let real_cmr_after = real_cmr.as_ref().map(|p| {
         std::fs::metadata(p)
