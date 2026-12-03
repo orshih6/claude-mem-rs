@@ -41,3 +41,10 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Smaller, faster release binary. Panics stay `unwind`: hooks catch them
+# and still print a valid envelope.
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
