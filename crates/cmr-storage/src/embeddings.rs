@@ -129,4 +129,60 @@ impl Db<'_> {
             .conn
             .execute("DELETE FROM embeddings WHERE model = ?1", [model])?)
     }
+
+    /// Documents of one kind in scope that have no vector for `model` yet,
+    /// oldest first. Private prompt turns (no text) are never embedded.
+    pub fn docs_missing_embedding(
+        &self,
+        kind: DocKind,
+        model: &str,
+        scope: &ProjectScope,
+        limit: usize,
+    ) -> Result<Vec<i64>> {
+        let mut params: Vec<String> = vec![model.to_string()];
+        let (from, cond) = match kind {
+            DocKind::Observation => ("observations t", scope.sql("t", true, &mut params)),
+            DocKind::Summary => ("summaries t", scope.sql("t", true, &mut params)),
+            DocKind::Prompt => (
+                "user_prompts t JOIN sessions s ON s.id = t.session_id",
+                format!(
+                    "t.is_private = 0 AND {}",
+                    scope.sql("s", false, &mut params)
+                ),
+            ),
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT t.id FROM {from}
+             WHERE {cond} AND NOT EXISTS (
+                SELECT 1 FROM embeddings e WHERE e.doc_kind = '{}' AND e.doc_id = t.id AND e.model = ?1)
+             ORDER BY t.id LIMIT {limit}",
+            kind.as_str()
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many documents of every kind still need a vector for `model`.
+    pub fn count_missing_embeddings(&self, model: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT
+               (SELECT COUNT(*) FROM observations t WHERE NOT EXISTS (SELECT 1 FROM embeddings e
+                  WHERE e.doc_kind = 'observation' AND e.doc_id = t.id AND e.model = ?1))
+             + (SELECT COUNT(*) FROM summaries t WHERE NOT EXISTS (SELECT 1 FROM embeddings e
+                  WHERE e.doc_kind = 'summary' AND e.doc_id = t.id AND e.model = ?1))
+             + (SELECT COUNT(*) FROM user_prompts t WHERE t.is_private = 0 AND NOT EXISTS (SELECT 1 FROM embeddings e
+                  WHERE e.doc_kind = 'prompt' AND e.doc_id = t.id AND e.model = ?1))",
+            [model],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Number of stored vectors per model.
+    pub fn embedding_counts(&self) -> Result<Vec<(String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT model, COUNT(*) FROM embeddings GROUP BY model ORDER BY model")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }

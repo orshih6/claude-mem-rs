@@ -1,0 +1,307 @@
+//! The search itself: keyword, vector and their fusion, per kind of record.
+//!
+//! - No query text: records passing the filters, newest first.
+//! - Query and no embedder: keyword search only (always available).
+//! - Query and an embedder: hybrid. Keyword hits (all words, then any word)
+//!   and vector hits (cosine >= `min_similarity`, within the recency window
+//!   unless a date filter is given) are merged by reciprocal rank fusion,
+//!   k = 60, ties to the newer record. Date orders take the union and sort
+//!   it by date. Same as claude-mem's Chroma path, with a local model.
+
+use std::collections::HashMap;
+
+use cmr_storage::{now_ms, Db, DocKind, Observation, Summary, UserPrompt};
+
+use crate::embed::{cosine, Embedder};
+use crate::filters::{Categories, Filters, OrderBy};
+use crate::keyword::{self, Hit, KeywordMode};
+
+/// RRF constant, as claude-mem (`src/shared/reciprocal-rank-fusion.ts`).
+pub const RRF_K: f64 = 60.0;
+/// Keyword candidates fed to fusion, as claude-mem (top 100).
+pub const FUSION_CANDIDATES: usize = 100;
+
+#[derive(Debug, Clone)]
+pub struct SearchRequest {
+    pub query: Option<String>,
+    pub filters: Filters,
+    pub categories: Categories,
+    pub order: OrderBy,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl SearchRequest {
+    pub fn new(query: Option<String>, filters: Filters) -> SearchRequest {
+        SearchRequest {
+            query: query.filter(|q| !q.trim().is_empty()),
+            filters,
+            categories: Categories::ALL,
+            order: OrderBy::Relevance,
+            limit: 20,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SearchOptions {
+    /// Vector hits older than this many days are left out unless the
+    /// request has a date filter (claude-mem: 90-day window).
+    pub recency_days: u32,
+    /// Vector hits below this cosine similarity are left out.
+    pub min_similarity: f32,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        SearchOptions {
+            recency_days: 90,
+            min_similarity: 0.25,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strategy {
+    FilterOnly,
+    Keyword,
+    Hybrid,
+}
+
+impl Strategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Strategy::FilterOnly => "filter",
+            Strategy::Keyword => "keyword",
+            Strategy::Hybrid => "hybrid",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchResults {
+    pub observations: Vec<Observation>,
+    pub summaries: Vec<Summary>,
+    pub prompts: Vec<UserPrompt>,
+    pub strategy: Option<Strategy>,
+    pub keyword_mode: Option<KeywordMode>,
+}
+
+impl SearchResults {
+    pub fn total(&self) -> usize {
+        self.observations.len() + self.summaries.len() + self.prompts.len()
+    }
+}
+
+pub struct Searcher<'a> {
+    pub db: Db<'a>,
+    pub embedder: Option<&'a dyn Embedder>,
+    pub options: SearchOptions,
+}
+
+/// Reciprocal rank fusion of ranked lists. Ties go to the record with the
+/// higher vector similarity (`sims`, when known), then to the newer one.
+pub fn rrf(lists: &[&[Hit]], sims: &HashMap<i64, f32>) -> Vec<Hit> {
+    let mut score: HashMap<i64, (f64, i64)> = HashMap::new();
+    for list in lists {
+        for (rank, h) in list.iter().enumerate() {
+            let e = score.entry(h.id).or_insert((0.0, h.epoch));
+            e.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
+        }
+    }
+    let sim = |id: &i64| sims.get(id).copied().unwrap_or(f32::MIN);
+    let mut out: Vec<(i64, f64, i64)> = score.into_iter().map(|(id, (s, e))| (id, s, e)).collect();
+    out.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(
+                sim(&b.0)
+                    .partial_cmp(&sim(&a.0))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
+            .then(b.2.cmp(&a.2))
+            .then(b.0.cmp(&a.0))
+    });
+    out.into_iter()
+        .map(|(id, _, epoch)| Hit { id, epoch })
+        .collect()
+}
+
+impl<'a> Searcher<'a> {
+    pub fn new(db: Db<'a>, embedder: Option<&'a dyn Embedder>) -> Self {
+        Searcher {
+            db,
+            embedder,
+            options: SearchOptions::default(),
+        }
+    }
+
+    /// Cosine similarity of every vector of one kind in scope.
+    pub fn similarities(
+        &self,
+        kind: DocKind,
+        query_vec: &[f32],
+        filters: &Filters,
+    ) -> Result<HashMap<i64, f32>, String> {
+        let Some(e) = self.embedder else {
+            return Ok(HashMap::new());
+        };
+        Ok(self
+            .db
+            .embeddings_in_scope(kind, e.model_id(), &filters.scope)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .map(|(id, v)| (*id, cosine(query_vec, v)))
+            .collect())
+    }
+
+    /// Vector hits of one kind, best first: similarity at least
+    /// `min_similarity`, passing the filters, within the recency window
+    /// unless the filters have a date range.
+    pub fn vector_hits(
+        &self,
+        kind: DocKind,
+        sims: &HashMap<i64, f32>,
+        filters: &Filters,
+        limit: usize,
+    ) -> Result<Vec<Hit>, String> {
+        let mut scored: Vec<(i64, f32)> = sims
+            .iter()
+            .map(|(id, s)| (*id, *s))
+            .filter(|(_, s)| *s >= self.options.min_similarity)
+            .collect();
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.0.cmp(&a.0))
+        });
+        scored.truncate(limit.max(1) * 4);
+        let since = (!filters.has_date() && self.options.recency_days > 0)
+            .then(|| now_ms() - self.options.recency_days as i64 * 86_400_000);
+        let ids: Vec<i64> = scored.iter().map(|(id, _)| *id).collect();
+        let mut hits = keyword::retain_filtered(&self.db, kind, filters, &ids, since)?;
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
+    /// Ranked hits for one kind.
+    fn kind_hits(
+        &self,
+        kind: DocKind,
+        req: &SearchRequest,
+        query_vec: Option<&[f32]>,
+        want: usize,
+    ) -> Result<(Vec<Hit>, Strategy, Option<KeywordMode>), String> {
+        let Some(query) = req.query.as_deref() else {
+            let hits = keyword::filter_only(&self.db, kind, &req.filters, req.order, want)?;
+            return Ok((hits, Strategy::FilterOnly, None));
+        };
+        let Some(qv) = query_vec else {
+            let (hits, mode) =
+                keyword::search(&self.db, kind, query, &req.filters, req.order, want, false)?;
+            return Ok((hits, Strategy::Keyword, Some(mode)));
+        };
+        let n = want.max(FUSION_CANDIDATES);
+        let (kw, mode) = keyword::search(
+            &self.db,
+            kind,
+            query,
+            &req.filters,
+            OrderBy::Relevance,
+            n,
+            true,
+        )?;
+        let sims = self.similarities(kind, qv, &req.filters)?;
+        let vec = self.vector_hits(kind, &sims, &req.filters, n)?;
+        let mut merged = rrf(&[&kw, &vec], &sims);
+        match req.order {
+            OrderBy::Relevance => {}
+            OrderBy::DateDesc => merged.sort_by(|a, b| b.epoch.cmp(&a.epoch).then(b.id.cmp(&a.id))),
+            OrderBy::DateAsc => merged.sort_by(|a, b| a.epoch.cmp(&b.epoch).then(a.id.cmp(&b.id))),
+        }
+        merged.truncate(want);
+        Ok((merged, Strategy::Hybrid, Some(mode)))
+    }
+
+    /// Runs a search and loads the records.
+    pub fn search(&self, req: &SearchRequest) -> Result<SearchResults, String> {
+        let query_vec = match (req.query.as_deref(), self.embedder) {
+            (Some(q), Some(e)) => e.embed(&[q])?.into_iter().next(),
+            _ => None,
+        };
+        let want = req.offset + req.limit.max(1);
+        let mut out = SearchResults::default();
+        let page = |hits: Vec<Hit>| -> Vec<i64> {
+            hits.into_iter()
+                .skip(req.offset)
+                .take(req.limit.max(1))
+                .map(|h| h.id)
+                .collect()
+        };
+        let scope = &req.filters.scope;
+        for kind in [DocKind::Observation, DocKind::Summary, DocKind::Prompt] {
+            if !req.categories.includes(kind) {
+                continue;
+            }
+            let (hits, strategy, mode) = self.kind_hits(kind, req, query_vec.as_deref(), want)?;
+            out.strategy = Some(strategy);
+            if kind == DocKind::Observation || out.keyword_mode.is_none() {
+                out.keyword_mode = mode.or(out.keyword_mode);
+            }
+            let ids = page(hits);
+            match kind {
+                DocKind::Observation => {
+                    out.observations = self
+                        .db
+                        .observations_by_ids(&ids, scope)
+                        .map_err(|e| e.to_string())?
+                }
+                DocKind::Summary => {
+                    out.summaries = self
+                        .db
+                        .summaries_by_ids(&ids, scope)
+                        .map_err(|e| e.to_string())?
+                }
+                DocKind::Prompt => {
+                    out.prompts = self
+                        .db
+                        .prompts_by_ids(&ids, scope)
+                        .map_err(|e| e.to_string())?
+                }
+            }
+        }
+        if out.strategy.is_none() {
+            out.strategy = Some(if req.query.is_none() {
+                Strategy::FilterOnly
+            } else if query_vec.is_some() {
+                Strategy::Hybrid
+            } else {
+                Strategy::Keyword
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rrf_rewards_agreement_and_breaks_ties_to_newer() {
+        let a = [Hit { id: 1, epoch: 10 }, Hit { id: 2, epoch: 20 }];
+        let b = [Hit { id: 3, epoch: 30 }, Hit { id: 2, epoch: 20 }];
+        let out: Vec<i64> = rrf(&[&a, &b], &HashMap::new())
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        // 2 is second in both lists and wins; 1 and 3 are first in one
+        // list each and tie, so the newer one (3) goes first.
+        assert_eq!(out, vec![2, 3, 1]);
+        // With similarities known, the closer record wins the tie.
+        let sims: HashMap<i64, f32> = [(1, 0.9), (3, 0.1)].into_iter().collect();
+        let out: Vec<i64> = rrf(&[&a, &b], &sims).into_iter().map(|h| h.id).collect();
+        assert_eq!(out, vec![2, 1, 3]);
+    }
+}

@@ -41,7 +41,9 @@ impl ProjectScope {
 
     /// Builds the SQL condition for a table alias, appending its parameters.
     /// `has_merged` says whether the table has a `merged_into_project` column.
-    pub(crate) fn sql(&self, alias: &str, has_merged: bool, params: &mut Vec<String>) -> String {
+    /// Public so the search crate can combine it with its own filters; the
+    /// parameters are positional (`?`), so append them in order.
+    pub fn sql(&self, alias: &str, has_merged: bool, params: &mut Vec<String>) -> String {
         match self {
             ProjectScope::All => "1".to_string(),
             ProjectScope::Projects {
@@ -63,6 +65,16 @@ impl ProjectScope {
                 }
                 sql
             }
+        }
+    }
+}
+
+impl ProjectScope {
+    /// True when the scope can see nothing (no non-empty key).
+    pub fn is_empty(&self) -> bool {
+        match self {
+            ProjectScope::All => false,
+            ProjectScope::Projects { keys, .. } => keys.iter().all(|k| k.trim().is_empty()),
         }
     }
 }

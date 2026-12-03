@@ -1,0 +1,33 @@
+[package]
+name = "cmr-search"
+description = "cmr search: keyword (FTS5), local vectors and hybrid ranking, the claude-mem tool formats, and the embedding model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["onnx", "fetch"]
+# Run all-MiniLM-L6-v2 in-process with tract (pure Rust, no system library).
+onnx = ["dep:tract-onnx"]
+# `cmr models fetch`: download the model over HTTPS (rustls, no system TLS).
+fetch = ["dep:reqwest"]
+
+[dependencies]
+cmr-storage.workspace = true
+cmr-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+unicode-normalization = "0.1"
+chrono.workspace = true
+tract-onnx = { version = "0.23", optional = true }
+reqwest = { workspace = true, optional = true, features = ["blocking", "rustls-tls"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -103,4 +103,30 @@ impl Db<'_> {
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// Prompts by id within scope (through their session's project), in the
+    /// order given. Private turns (no text) are included; callers skip them.
+    pub fn prompts_by_ids(&self, ids: &[i64], scope: &ProjectScope) -> Result<Vec<UserPrompt>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut params: Vec<String> = Vec::new();
+        let cond = scope.sql("s", false, &mut params);
+        let id_list = ids
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM user_prompts p JOIN sessions s ON s.id = p.session_id
+             WHERE p.id IN ({id_list}) AND {cond}"
+        ))?;
+        let rows: Vec<UserPrompt> = stmt
+            .query_map(rusqlite::params_from_iter(params.iter()), from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| rows.iter().find(|p| p.id == *id).cloned())
+            .collect())
+    }
 }

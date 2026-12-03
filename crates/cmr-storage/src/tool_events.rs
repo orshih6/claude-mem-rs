@@ -1,6 +1,6 @@
 use rusqlite::{params, Row};
 
-use crate::{now_ms, Db, NewToolEvent, Result, ToolEvent};
+use crate::{now_ms, Db, NewToolEvent, ProjectScope, Result, ToolEvent};
 
 const COLUMNS: &str =
     "id, session_id, project, tool_use_id, tool_name, tool_input, tool_response, cwd, \
@@ -90,5 +90,45 @@ impl Db<'_> {
         ))?;
         let rows = stmt.query_map([observation_id], from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Tool events by numeric id or by `tool_use_id`, within scope, in the
+    /// order given (claude-mem's `get_tool_uses` accepts both).
+    pub fn tool_events_by_refs(
+        &self,
+        refs: &[String],
+        scope: &ProjectScope,
+        limit: usize,
+    ) -> Result<Vec<ToolEvent>> {
+        let mut out: Vec<ToolEvent> = Vec::new();
+        for r in refs {
+            if out.len() >= limit {
+                break;
+            }
+            let mut params: Vec<String> = vec![r.trim().trim_start_matches('#').to_string()];
+            let cond = scope.sql("t", false, &mut params);
+            let by = if params[0].chars().all(|c| c.is_ascii_digit()) && !params[0].is_empty() {
+                "CAST(t.id AS TEXT) = ?1"
+            } else {
+                "t.tool_use_id = ?1"
+            };
+            let cols = COLUMNS
+                .split(", ")
+                .map(|c| format!("t.{}", c.trim()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {cols} FROM tool_events t WHERE {by} AND {cond} ORDER BY t.id"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), from_row)?;
+            for row in rows {
+                let row = row?;
+                if !out.iter().any(|x| x.id == row.id) {
+                    out.push(row);
+                }
+            }
+        }
+        out.truncate(limit);
+        Ok(out)
     }
 }

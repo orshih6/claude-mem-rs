@@ -9,6 +9,7 @@
 //! [`Store::transaction`], so callers can make several writes atomic (for
 //! example "store the observation and remove its queue item").
 
+mod delete;
 mod embeddings;
 mod error;
 mod fts;
@@ -29,6 +30,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
+pub use delete::DeleteReport;
 pub use error::{Error, Result};
 pub use fts::{FtsHit, FtsQuery, MatchMode};
 pub use legacy::ExtraTable;
