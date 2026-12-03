@@ -261,6 +261,16 @@ docker run -d --name cmr -p 127.0.0.1:37777:37777 -v cmr-data:/data \
   -e CMR_TOKEN="$(openssl rand -hex 32)" cmr
 ```
 
+Compiling the image needs about 6 GB of memory, more than Docker Desktop
+gives by default. A built image for amd64 and arm64 is on the GitHub
+Container Registry (the `Image` workflow builds it on GitHub's machines):
+
+```sh
+docker pull ghcr.io/orshih6/claude-mem-rs:latest
+docker run -d --name cmr -p 127.0.0.1:37777:37777 -v cmr-data:/data \
+  -e CMR_TOKEN="$(openssl rand -hex 32)" ghcr.io/orshih6/claude-mem-rs:latest
+```
+
 The image holds one static binary, runs as an unprivileged user and keeps
 everything in the `/data` volume. Because it listens on all interfaces
 inside the container it refuses to start without a token of 16 or more

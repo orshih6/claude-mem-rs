@@ -1,0 +1,72 @@
+name: Image
+
+# Builds the Docker image of the cmr worker on GitHub's machines and pushes
+# it to the GitHub Container Registry, for people whose own Docker has too
+# little memory to compile it (the build needs about 6 GB).
+#
+#   docker pull ghcr.io/<owner>/<repository>:latest
+#
+# Runs by hand (Actions, "Image", "Run workflow") and on a version tag.
+# Each architecture is built on its own native runner, then the two are
+# joined under one tag: `sha-<commit>`, `latest`, and the version for a tag.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Build
+        run: |
+          docker build \
+            --label "org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            -t "$IMAGE:sha-${GITHUB_SHA::7}-${{ matrix.arch }}" .
+      - name: The image refuses to start without a token
+        run: |
+          if docker run --rm "$IMAGE:sha-${GITHUB_SHA::7}-${{ matrix.arch }}"; then
+            echo "started without a token"; exit 1
+          fi
+      - name: Push
+        run: docker push "$IMAGE:sha-${GITHUB_SHA::7}-${{ matrix.arch }}"
+
+  publish:
+    name: join the architectures
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to ghcr.io
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Tag sha, latest and the version
+        run: |
+          short="${GITHUB_SHA::7}"
+          tags=(-t "$IMAGE:sha-$short" -t "$IMAGE:latest")
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tags+=(-t "$IMAGE:${GITHUB_REF_NAME#v}")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$IMAGE:sha-$short-amd64" "$IMAGE:sha-$short-arm64"
+          docker buildx imagetools inspect "$IMAGE:sha-$short"
