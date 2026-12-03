@@ -16,7 +16,8 @@
 //! - **Safe to run twice.** Each row is matched on its natural key before it
 //!   is inserted: sessions on (platform, content session id), observations
 //!   on (session, content hash), summaries on (session, time, turn), prompts
-//!   on their source row (or the same turn and text), tool events on (session, tool_use_id), legacy rows
+//!   on their source row (or, for a row with no source key, the same turn
+//!   and text), tool events on (session, tool_use_id), legacy rows
 //!   on (table, primary key). A second run adds nothing.
 //! - **Cleaned like hooked text.** Every text value is run through the same
 //!   privacy-tag stripping and secret redaction the hooks apply
@@ -850,14 +851,17 @@ fn import_prompt(db: &Db<'_>, row: &Row, maps: &Maps, private: bool) -> R {
         },
         text(row, "id").unwrap_or_default()
     );
-    // Already here: this source row (an earlier import), or the same turn
-    // with the same text (cmr's own capture of that session, or an import
-    // made before source keys existed).
+    // Already here: this source row (an earlier import), or, for a row
+    // with no source key (cmr's own capture of that session, or an import
+    // made before source keys existed), the same turn with the same text.
+    // A row with a different source key is another claude-mem prompt, even
+    // with the same turn and text ("continue" twice), so it never matches.
     let existing: Option<i64> = conn
         .query_row(
             "SELECT id FROM user_prompts WHERE session_id = ?1
                AND (source_key = ?2
-                    OR (prompt_number = ?3 AND prompt_text IS ?4 AND is_private = ?5))
+                    OR (source_key IS NULL AND prompt_number = ?3
+                        AND prompt_text IS ?4 AND is_private = ?5))
              LIMIT 1",
             params![
                 session,
