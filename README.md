@@ -254,16 +254,24 @@ or without compose:
 
 ```sh
 docker build -t cmr .
-docker run -d --name cmr -p 37777:37777 -v cmr-data:/data \
+docker run -d --name cmr -p 127.0.0.1:37777:37777 -v cmr-data:/data \
   -e CMR_TOKEN="$(openssl rand -hex 32)" cmr
 ```
 
 The image holds one static binary, runs as an unprivileged user and keeps
-everything in the `/data` volume. Because it listens on all interfaces it
-refuses to start without a token of 16 or more characters. The API is
-plain HTTP: expose it only on a private network (WireGuard, Tailscale, a
-LAN you trust) or reach it through an SSH tunnel
-(`ssh -L 37777:127.0.0.1:37777 server`).
+everything in the `/data` volume. Because it listens on all interfaces
+inside the container it refuses to start without a token of 16 or more
+characters. The API is plain HTTP, so the port is published on the host's
+127.0.0.1 only. To reach it from other machines, choose one:
+
+- an SSH tunnel from each laptop: `ssh -N -L 37777:127.0.0.1:37777 server`,
+  then `url = "http://127.0.0.1:37777"` below;
+- a private address of the server: put `CMR_BIND=<address>` in `.env` (for
+  example its Tailscale `100.x` address, a WireGuard address, or a LAN
+  address you trust) and run `docker compose up -d` again; with
+  `docker run`, use `-p <address>:37777:37777`.
+
+Never publish it on `0.0.0.0` on a host with a public address.
 
 On each laptop, install the plugin as usual and point it at the server in
 `~/.cmr/config.toml`:

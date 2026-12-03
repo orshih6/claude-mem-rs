@@ -1205,8 +1205,11 @@ container health check.
 binary; the image is `scratch` with that binary, LICENSE and NOTICE, user
 65532, `/data` as a volume, configuration by `ENV` (`CMR_WORKER_BIND=0.0.0.0`,
 port 37777, no idle exit, no autostart, `CMR_WORKER_TOKEN_ENV=CMR_TOKEN`).
-With no token it refuses to start (step 2 rule). `docker-compose.yml` adds
-a read-only root file system, a `/tmp` tmpfs, all capabilities dropped and
+With no token it refuses to start (step 2 rule). `docker-compose.yml`
+publishes the port on `${CMR_BIND:-127.0.0.1}` only (step 5: it was
+`37777:37777`, every host interface, against the file's own advice); the
+README says how to use an SSH tunnel or set `CMR_BIND` to a private
+address (Tailscale, WireGuard, LAN). It adds a read-only root file system, a `/tmp` tmpfs, all capabilities dropped and
 a commented Ollama service. The same configuration is tested without
 Docker in `crates/cmr/tests/remote.rs`. Docker was not running on the
 machine where step 4 was built, so `docker build` was not run here; CI

@@ -4,8 +4,18 @@
 #   docker compose up -d
 #
 # Then point the hooks on each laptop at it (README, "Self-hosting").
-# Expose the port only on a private network (WireGuard, Tailscale, a LAN
-# you trust) or reach it through an SSH tunnel: the API is plain HTTP.
+#
+# The API is plain HTTP, so the port is published on 127.0.0.1 only by
+# default. Reach it through an SSH tunnel
+#
+#   ssh -N -L 37777:127.0.0.1:37777 server
+#
+# or publish it on a private address of this host (Tailscale, WireGuard, a
+# LAN you trust) by adding to .env, for example:
+#
+#   CMR_BIND=100.101.102.103     # this host's Tailscale address
+#
+# Never 0.0.0.0 on a host with a public address.
 
 services:
   cmr:
@@ -15,7 +25,7 @@ services:
     environment:
       CMR_TOKEN: ${CMR_TOKEN:?set CMR_TOKEN in .env (16+ characters)}
     ports:
-      - "37777:37777"
+      - "${CMR_BIND:-127.0.0.1}:37777:37777"
     volumes:
       - cmr-data:/data
     read_only: true
