@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+mod commands;
+
 use clap::{Parser, Subcommand};
 use cmr_core::paths::DataDir;
 use cmr_core::project::project_for;
@@ -14,6 +16,7 @@ use cmr_core::runtime::{http_request, worker_is_running, WorkerInfo};
 use cmr_core::{Config, Mode};
 use cmr_hooks::{HookEnv, HookKind};
 use cmr_storage::{now_ms, Store, WorkStatus};
+use commands::DeleteTarget;
 
 #[derive(Parser)]
 #[command(
@@ -60,8 +63,129 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ConfigCmd,
     },
-    /// Check the data directory, database, worker and providers.
+    /// Check the data directory, database, worker, providers and search.
     Doctor,
+    /// What is stored, the worker, the providers and search.
+    Status,
+    /// The MCP server on stdin/stdout (Claude Code starts it).
+    Mcp,
+    /// Search memory (the `search` tool's index).
+    Search {
+        /// Words to search for. Empty: newest records matching the filters.
+        query: Vec<String>,
+        /// Project (default: the current directory's).
+        #[arg(long)]
+        project: Option<String>,
+        /// observations, sessions or prompts (comma-separated), or an
+        /// observation type.
+        #[arg(long = "type")]
+        kind: Option<String>,
+        /// Observation types, comma-separated (bugfix, feature, ...).
+        #[arg(long)]
+        obs_type: Option<String>,
+        /// Concepts, comma-separated (gotcha, how-it-works, ...).
+        #[arg(long)]
+        concepts: Option<String>,
+        /// File paths or parts of them, comma-separated.
+        #[arg(long)]
+        files: Option<String>,
+        /// From this date (YYYY-MM-DD, ISO time or epoch ms).
+        #[arg(long)]
+        since: Option<String>,
+        /// Up to this date.
+        #[arg(long)]
+        until: Option<String>,
+        /// relevance (default), date_desc or date_asc.
+        #[arg(long)]
+        order: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+    },
+    /// Records around an anchor (an id, S<id>, or a time) or a query's best hit.
+    Timeline {
+        anchor: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = 5)]
+        before: usize,
+        #[arg(long, default_value_t = 5)]
+        after: usize,
+    },
+    /// Show one record: 12 (observation), S12 (summary), P12 (prompt).
+    Show {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List sessions, newest first.
+    Sessions {
+        #[arg(long)]
+        project: Option<String>,
+        /// Every project.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Export records as JSON (default: the current project).
+    Export {
+        #[arg(long)]
+        project: Option<String>,
+        /// Every project.
+        #[arg(long)]
+        all: bool,
+        /// Write to this file (mode 0600) instead of stdout.
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+    /// Delete memory. Rows, their search index entries and vectors go.
+    Delete {
+        #[command(subcommand)]
+        what: DeleteCmd,
+    },
+    /// The local embedding model for vector search (optional).
+    Models {
+        #[command(subcommand)]
+        cmd: ModelsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DeleteCmd {
+    /// One observation by id.
+    Observation { id: i64 },
+    /// One session summary by id.
+    Summary { id: i64 },
+    /// One user prompt by id.
+    Prompt { id: i64 },
+    /// A session (row id or Claude Code session id) and everything in it.
+    Session { id: String },
+    /// Every record of a project.
+    Project {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// All memory in this data directory.
+    All {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelsCmd {
+    /// Known models and whether they are fetched.
+    List,
+    /// Download a model (default: search.model) from its source, checked
+    /// against pinned SHA-256 hashes. The only command that downloads.
+    Fetch { name: Option<String> },
+    /// Re-check the fetched files' hashes.
+    Verify { name: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -74,6 +198,16 @@ enum WorkerCmd {
     Stop,
     /// Show whether a worker runs, its queue and providers.
     Status,
+    /// Stop the running worker, then start a new one.
+    Restart,
+    /// Print the end of the worker log.
+    Logs {
+        #[arg(long, short = 'n', default_value_t = 50)]
+        lines: usize,
+        /// Keep printing new lines.
+        #[arg(long, short)]
+        follow: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -105,6 +239,10 @@ enum ConfigCmd {
     Path,
     /// Write a commented config.toml with the defaults, if none exists.
     Init,
+    /// Print one effective setting, e.g. `provider.chain`.
+    Get { key: String },
+    /// Set one setting in config.toml, e.g. `search.embedder off`.
+    Set { key: String, value: String },
 }
 
 fn main() -> ExitCode {
@@ -120,6 +258,69 @@ fn main() -> ExitCode {
         Cmd::Queue { cmd } => result(queue(data, cmd)),
         Cmd::Config { cmd } => result(config(data, cmd)),
         Cmd::Doctor => result(doctor(data)),
+        Cmd::Status => result(commands::status(data)),
+        Cmd::Mcp => result(commands::mcp(data)),
+        Cmd::Search {
+            query,
+            project,
+            kind,
+            obs_type,
+            concepts,
+            files,
+            since,
+            until,
+            order,
+            limit,
+            offset,
+        } => result(commands::search(
+            data,
+            commands::SearchArgs {
+                query,
+                project,
+                kind,
+                obs_type,
+                concepts,
+                files,
+                since,
+                until,
+                order,
+                limit,
+                offset,
+            },
+        )),
+        Cmd::Timeline {
+            anchor,
+            query,
+            project,
+            before,
+            after,
+        } => result(commands::timeline(
+            data, anchor, query, project, before, after,
+        )),
+        Cmd::Show { id, json } => result(commands::show(data, &id, json)),
+        Cmd::Sessions {
+            project,
+            all,
+            limit,
+        } => result(commands::sessions(data, project, all, limit)),
+        Cmd::Export { project, all, out } => result(commands::export(data, project, all, out)),
+        Cmd::Delete { what } => result(match what {
+            DeleteCmd::Observation { id } => {
+                commands::delete(data, DeleteTarget::Observation(id), true)
+            }
+            DeleteCmd::Summary { id } => commands::delete(data, DeleteTarget::Summary(id), true),
+            DeleteCmd::Prompt { id } => commands::delete(data, DeleteTarget::Prompt(id), true),
+            DeleteCmd::Session { id } => commands::delete(data, DeleteTarget::Session(id), true),
+            DeleteCmd::Project { name, yes } => {
+                commands::delete(data, DeleteTarget::Project(name), yes)
+            }
+            DeleteCmd::All { yes } => commands::delete(data, DeleteTarget::All, yes),
+        }),
+        Cmd::Models { cmd } => result(match cmd {
+            ModelsCmd::List => commands::models_list(data),
+            ModelsCmd::Fetch { name } => commands::models_fetch(data, name),
+            ModelsCmd::Verify { name } => commands::models_verify(data, name),
+        }),
     }
 }
 
@@ -215,6 +416,11 @@ fn worker_call(
 
 fn worker(data: DataDir, cmd: WorkerCmd) -> Result<(), String> {
     match cmd {
+        WorkerCmd::Restart => {
+            worker(data.clone(), WorkerCmd::Stop)?;
+            worker(data, WorkerCmd::Start)
+        }
+        WorkerCmd::Logs { lines, follow } => commands::worker_logs(data, lines, follow),
         WorkerCmd::Run => {
             let cfg = load(&data)?;
             match cmr_worker::run(data, cfg) {
@@ -301,6 +507,14 @@ fn worker(data: DataDir, cmd: WorkerCmd) -> Result<(), String> {
             println!("providers: {}", p.join(" -> "));
             for n in v["notes"].as_array().into_iter().flatten() {
                 println!("note: {}", n.as_str().unwrap_or(""));
+            }
+            if let Some(e) = v["embedder"].as_str().filter(|e| !e.is_empty()) {
+                let backlog = v["embed_backlog"].as_i64().unwrap_or(-1);
+                if backlog > 0 {
+                    println!("embedder: {e}; {backlog} record(s) waiting for a vector");
+                } else {
+                    println!("embedder: {e}");
+                }
             }
             if let Some(map) = v["paused"].as_object() {
                 for (k, until) in map {
@@ -448,6 +662,14 @@ max_chars = 10000
 file_context = true
 banner = true
 
+[search]
+# Keyword search always works. Vector search needs the local model:
+# run `cmr models fetch` once (all-MiniLM-L6-v2, Apache-2.0, ~90 MB).
+embedder = "auto"               # auto (use the model when fetched), onnx, off
+model = "all-MiniLM-L6-v2"
+recency_days = 90               # vector hits older than this need a date filter
+min_similarity = 0.25
+
 [worker]
 bind = "127.0.0.1"
 port = 0                        # 0 = any free port
@@ -472,6 +694,8 @@ fn config(data: DataDir, cmd: ConfigCmd) -> Result<(), String> {
             }
             print!("{}", cfg.to_toml());
         }
+        ConfigCmd::Get { key } => return commands::config_get(data, &key),
+        ConfigCmd::Set { key, value } => return commands::config_set(data, &key, &value),
         ConfigCmd::Init => {
             let path = data.config_path();
             if path.exists() {
@@ -519,6 +743,20 @@ fn doctor(data: DataDir) -> Result<(), String> {
     println!("providers: {}", names.join(" -> "));
     for n in chain.notes {
         println!("note: {n}");
+    }
+    if let Ok(store) = Store::open(data.db_path()) {
+        println!("{}", commands::search_line(&data, &cfg, &store));
+    }
+    if let Some(spec) = cmr_search::models::spec(&cfg.search.model) {
+        if cmr_search::models::is_installed(&data, spec) {
+            match cmr_search::models::verify(&data, spec) {
+                Ok(()) => println!("model {}: files match their pinned hashes", spec.name),
+                Err(e) => println!(
+                    "model {}: ERROR {e} (run `cmr models fetch` again)",
+                    spec.name
+                ),
+            }
+        }
     }
     Ok(())
 }

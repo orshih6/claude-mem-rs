@@ -9,38 +9,15 @@ use std::time::Duration;
 
 use common::{none_config, stub_config, Env, StubServer};
 
-const FIXTURES: &[&str] = &[
-    "01-session-start.json",
-    "02-user-prompt.json",
-    "03-pre-read.json",
-    "04-post-read.json",
-    "05-post-bash-fail.json",
-    "06-post-edit.json",
-    "07-post-bash-ok.json",
-    "08-post-todo.json",
-    "09-stop.json",
-    "10-session-end.json",
-];
-
 /// Runs the first session and waits for the worker (started by the hooks)
-/// to finish the queue.
+/// to finish the queue. The session itself is the shared fixture in
+/// `common::run_scripted_session`.
 fn first_session(env: &Env) {
-    for f in FIXTURES {
-        let out = env.hook_fixture(f, "sess-1");
-        if *f == "01-session-start.json" {
-            let ctx = out["hookSpecificOutput"]["additionalContext"]
-                .as_str()
-                .unwrap();
-            assert!(ctx.contains("No previous sessions found."), "{ctx}");
-            assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
-        } else {
-            // Every other event answers with claude-mem's empty envelope.
-            assert_eq!(out, serde_json::json!({}), "{f}");
-        }
-    }
-    env.wait_for(30, "the queue to drain and a summary", || {
-        env.open_items() == 0 && env.count("SELECT COUNT(*) FROM summaries") >= 1
-    });
+    let start = common::run_scripted_session(env, "sess-1");
+    let ctx = start["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(ctx.contains("No previous sessions found."), "{ctx}");
 }
 
 fn check_privacy(env: &Env) {

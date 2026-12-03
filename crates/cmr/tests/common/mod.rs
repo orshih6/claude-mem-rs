@@ -307,3 +307,66 @@ pub fn stub_config(base_url: &str, concurrency: usize) -> String {
         "[provider]\nchain = [\"stub\"]\ntimeout_secs = 20\n[provider.stub]\nkind = \"openai-compatible\"\nbase_url = \"{base_url}\"\nmodel = \"stub-model\"\n[queue]\nconcurrency = {concurrency}\nlease_secs = 30\n[worker]\nidle_exit_secs = 30\n"
     )
 }
+
+/// The scripted session of step 2: one prompt, a Read, a failed Bash, an
+/// Edit, a passing Bash, a TodoWrite (skipped), Stop and SessionEnd.
+pub const FIXTURES: &[&str] = &[
+    "01-session-start.json",
+    "02-user-prompt.json",
+    "03-pre-read.json",
+    "04-post-read.json",
+    "05-post-bash-fail.json",
+    "06-post-edit.json",
+    "07-post-bash-ok.json",
+    "08-post-todo.json",
+    "09-stop.json",
+    "10-session-end.json",
+];
+
+/// Runs the scripted session through the real hooks and waits until the
+/// worker they start has drained the queue and stored a summary.
+/// Returns what the first SessionStart printed.
+pub fn run_scripted_session(env: &Env, session: &str) -> Value {
+    let mut start = Value::Null;
+    for f in FIXTURES {
+        let out = env.hook_fixture(f, session);
+        if *f == "01-session-start.json" {
+            assert_eq!(out["hookSpecificOutput"]["hookEventName"], "SessionStart");
+            start = out;
+        } else {
+            // Every other event answers with claude-mem's empty envelope.
+            assert_eq!(out, serde_json::json!({}), "{f}");
+        }
+    }
+    env.wait_for(30, "the queue to drain and a summary", || {
+        env.open_items() == 0 && env.count("SELECT COUNT(*) FROM summaries") >= 1
+    });
+    start
+}
+
+/// Config for the shared fixture: no model provider, raw tool events kept
+/// (for `get_tool_uses`), and the given embedder (`off` or `fake`).
+pub fn fixture_config(embedder: &str) -> String {
+    format!(
+        "[provider]\nchain = [\"none\"]\n[capture]\nraw_tool_events = true\n[search]\nembedder = \"{embedder}\"\n[worker]\nidle_exit_secs = 30\n"
+    )
+}
+
+/// A data directory filled by the scripted session (the shared fixture of
+/// step 3). With the fake embedder it also waits for every vector. The
+/// worker is stopped before returning, so tests see a quiet database.
+pub fn filled(embedder: &str) -> Env {
+    let env = Env::new(&fixture_config(embedder));
+    run_scripted_session(&env, "sess-1");
+    if embedder == "fake" {
+        env.wait_for(30, "vectors for every record", || {
+            env.count("SELECT COUNT(*) FROM embeddings WHERE model = 'fake-64'")
+                == env.count("SELECT COUNT(*) FROM observations")
+                    + env.count("SELECT COUNT(*) FROM summaries")
+                    + env.count("SELECT COUNT(*) FROM user_prompts WHERE is_private = 0")
+        });
+    }
+    let out = env.run(&["worker", "stop"]);
+    assert!(out.status.success(), "{out:?}");
+    env
+}

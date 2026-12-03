@@ -16,8 +16,17 @@ cmr-storage.workspace = true
 cmr-providers.workspace = true
 cmr-hooks.workspace = true
 cmr-worker.workspace = true
+cmr-search.workspace = true
+cmr-mcp.workspace = true
 serde_json.workspace = true
 clap.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+
+[features]
+default = ["fetch"]
+# `cmr models fetch` (HTTPS download of the embedding model).
+fetch = ["cmr-search/fetch"]
 
 [dev-dependencies]
 tempfile.workspace = true
