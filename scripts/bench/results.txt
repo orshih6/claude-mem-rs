@@ -1,0 +1,74 @@
+# cmr vs claude-mem v17.2.0 (7cf2129), 2026-12-04T06:28Z
+# docker 29.6.1, linux/aarch64, 8 CPUs, 2067832832 bytes, N=100
+## run 1 cmr
+install_bytes 25601760
+worker_start_ms 121.2
+idle_rss_kib 8396
+idle_processes 1
+#    13  8396 /usr/local/bin/cmr --data-dir /root/.cmr worker run
+hook_SessionStart_ms mean 2.8 p50 2.2 p95 5.7
+hook_UserPromptSubmit_ms mean 9.1 p50 8.9 p95 10.0
+hook_PreToolUse_ms mean 1.5 p50 1.4 p95 1.6
+hook_PostToolUse_ms mean 9.5 p50 9.2 p95 11.6
+after_hooks_rss_kib 8372
+data_bytes 4587803
+## run 1 claude-mem
+install_bytes 730383278
+worker_start_ms 1952.7
+idle_rss_kib 164992
+idle_processes 1
+#    65 164992 /usr/local/bin/bun --no-install /root/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs --daemon
+hook_SessionStart_ms mean 76.0 p50 73.6 p95 81.5
+hook_UserPromptSubmit_ms mean 79.9 p50 78.3 p95 88.2
+hook_PreToolUse_ms mean 76.4 p50 74.0 p95 85.4
+hook_PostToolUse_ms mean 74.1 p50 72.9 p95 80.4
+after_hooks_rss_kib 181964
+data_bytes 7220495
+## run 2 cmr
+install_bytes 25601760
+worker_start_ms 107.5
+idle_rss_kib 8404
+idle_processes 1
+#    13  8404 /usr/local/bin/cmr --data-dir /root/.cmr worker run
+hook_SessionStart_ms mean 2.7 p50 2.3 p95 4.9
+hook_UserPromptSubmit_ms mean 9.3 p50 9.0 p95 11.0
+hook_PreToolUse_ms mean 1.4 p50 1.4 p95 1.6
+hook_PostToolUse_ms mean 9.6 p50 9.4 p95 10.7
+after_hooks_rss_kib 8380
+data_bytes 4703163
+## run 2 claude-mem
+install_bytes 730383278
+worker_start_ms 1879.2
+idle_rss_kib 164404
+idle_processes 1
+#    65 164404 /usr/local/bin/bun --no-install /root/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs --daemon
+hook_SessionStart_ms mean 79.0 p50 75.4 p95 91.3
+hook_UserPromptSubmit_ms mean 80.5 p50 78.9 p95 90.8
+hook_PreToolUse_ms mean 76.1 p50 74.7 p95 84.2
+hook_PostToolUse_ms mean 76.4 p50 74.8 p95 88.9
+after_hooks_rss_kib 184152
+data_bytes 7220495
+## run 3 cmr
+install_bytes 25601760
+worker_start_ms 111.8
+idle_rss_kib 8412
+idle_processes 1
+#    13  8412 /usr/local/bin/cmr --data-dir /root/.cmr worker run
+hook_SessionStart_ms mean 2.8 p50 2.2 p95 5.0
+hook_UserPromptSubmit_ms mean 9.3 p50 9.1 p95 10.5
+hook_PreToolUse_ms mean 1.6 p50 1.5 p95 1.9
+hook_PostToolUse_ms mean 9.5 p50 9.3 p95 10.2
+after_hooks_rss_kib 8388
+data_bytes 4620763
+## run 3 claude-mem
+install_bytes 730383278
+worker_start_ms 1887.0
+idle_rss_kib 165256
+idle_processes 1
+#    65 165256 /usr/local/bin/bun --no-install /root/.claude/plugins/marketplaces/thedotmack/plugin/scripts/worker-service.cjs --daemon
+hook_SessionStart_ms mean 79.0 p50 75.8 p95 89.1
+hook_UserPromptSubmit_ms mean 81.3 p50 79.6 p95 88.7
+hook_PreToolUse_ms mean 85.0 p50 77.0 p95 127.1
+hook_PostToolUse_ms mean 78.3 p50 75.0 p95 94.5
+after_hooks_rss_kib 179564
+data_bytes 7220495
