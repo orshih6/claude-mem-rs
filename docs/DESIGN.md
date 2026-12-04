@@ -1297,8 +1297,18 @@ server path of section 6 is covered by `crates/cmr/tests/session.rs`.
 container worker logs to the container's output instead.
 
 **Measurements** (README, "Measurements"; `scripts/measure.sh`, release
-build, Apple M-series): binary 24.0 MiB; worker idle 14.8 MiB resident with 200 observations and no model; hooks 5.0 ms (PreToolUse) to 10.2 ms (PostToolUse) per call, whole process, mean of 100. Both targets of improvement 14 (30 MB, 30 ms) are met. claude-mem was not benchmarked:
-running its hooks starts its worker with telemetry on by default.
+build, Apple M-series): binary 24.0 MiB; worker idle 14.8 MiB resident with 200 observations and no model; hooks 5.0 ms (PreToolUse) to 10.2 ms (PostToolUse) per call, whole process, mean of 100. Both targets of improvement 14 (30 MB, 30 ms) are met.
+
+**Against claude-mem** (README, "Against claude-mem"; `scripts/bench/run.sh`).
+Both run in one Docker container with `--network none`, which is the
+sandbox that running claude-mem's worker needed: telemetry, auto-update and
+model calls cannot leave it. Mean of 3 runs: worker idle 8.2 MiB against
+161.0 MiB, worker start 0.11 s against 1.9 s, hooks 1.5 to 9.5 ms against
+76 to 81 ms, install 24.4 MiB against 696.6 MiB. claude-mem is measured at
+its best (telemetry, auto-update and Chroma off; seeded with the same 200
+observations, since it stores none without a model). The cmr binary is the
+published image: building it inside Docker Desktop's default 2 GB VM runs
+out of memory.
 
 **Parity.** rust-anything was not used in step 4 either. Bun is installed
 on this machine and was used to build the importer's fixture with
@@ -1325,7 +1335,7 @@ Each one is a stated change in behaviour.
 | 11 | One TOML config with only real settings | claude-mem writes about 300 keys to `settings.json` on first run. |
 | 12 | Explicit schema migrations, refusal of a newer database | claude-mem's constructor runs about 60 idempotent `ensure*` steps on every start. |
 | 13 | Prompts are FTS-searchable | claude-mem searches prompts with LIKE (`SessionSearch.ts`). |
-| 14 | Lower memory and start-up | Target: worker under 30 MB resident without the embedding model, hooks under 30 ms. Measured in step 4 (4.10, `scripts/measure.sh`): both met. claude-mem was not benchmarked (4.10). |
+| 14 | Lower memory and start-up | Target: worker under 30 MB resident without the embedding model, hooks under 30 ms. Measured in step 4 (4.10, `scripts/measure.sh`): both met. Against claude-mem in a no-network container (4.10, `scripts/bench/run.sh`): about 20 times less memory and 8 to 50 times faster hooks. |
 | 15 | Real tests for the cost and crash rules | Queue recovery after a real process abort is tested (`crates/cmr-storage/tests/queue.rs`). |
 | 16 | Deletes really delete | Rows, FTS entries, vectors and `kv` marks go together; `secure_delete`, and after a project or full delete `VACUUM` and a WAL checkpoint, so the text is gone from disk (4.9). |
 | 17 | Filters that apply | A concept or type filter no longer returns unfiltered summaries and prompts (4.9). |

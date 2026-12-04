@@ -370,11 +370,38 @@ Hook times are the wall time of the whole process (start, read stdin,
 SQLite, print), the mean of 100 runs. Most of the binary is the in-process
 ONNX runtime for vector search.
 
-claude-mem itself was not benchmarked here: running its hooks starts its
-worker, whose telemetry is on by default, so it was not run outside the
-fixture build below. For scale only: claude-mem runs on Bun, whose binary
-on this machine is 59.0 MiB (Bun 1.4.2, 61,884,464 bytes), and its `plugin/scripts` directory is
-10.9 MiB without source maps (11,423,528 bytes) (both measured with `wc -c`).
+### Against claude-mem
+
+`scripts/bench/run.sh` runs both in the same Linux container with the
+network off (`--network none`), so claude-mem's telemetry, auto-update and
+model calls cannot reach anything, and nothing outside Docker is touched.
+claude-mem v17.2.0 is installed the way its installer does it (same
+`bun install` flags, compiled `claude-mem` launcher on PATH); cmr is the
+published image. Same steps for both: start the worker, 200 tool events in
+one session, then each hook 100 times. Neither has a model. claude-mem
+stores nothing without one, so its database is seeded with 200
+observations by its own `SessionStore` first, and both context hooks return
+200 observations. Results are the mean of 3 runs (`scripts/bench/results.txt`;
+Docker Desktop on an Apple M-series laptop, linux/arm64, 8 CPUs, 2 GB):
+
+| What | cmr | claude-mem |
+|---|---|---|
+| On disk after install | 24.4 MiB (one binary) | 696.6 MiB (Bun, launcher, `node_modules`) |
+| Worker start | 0.11 s | 1.9 s |
+| Worker memory, idle after 200 events | 8.2 MiB | 161.0 MiB |
+| Worker memory after 400 more hook calls | 8.2 MiB | 177.6 MiB |
+| SessionStart hook (context) | 2.8 ms | 78.0 ms |
+| UserPromptSubmit hook | 9.2 ms | 80.6 ms |
+| PreToolUse hook (file context) | 1.5 ms | 79.2 ms |
+| PostToolUse hook (async in both) | 9.5 ms | 76.3 ms |
+
+Hook times are whole-process wall time per call, mean of 100 (p95 is in
+the results file). This is claude-mem's best case: telemetry and
+auto-update are turned off, and its Chroma vector sync cannot start without
+Python and the network, so the extra process it runs in a normal install is
+not counted. Its PostToolUse is async, so Claude Code does not wait for it;
+the other three hooks are waited for at every session start, prompt and
+file read.
 
 ## Not built
 
@@ -384,7 +411,6 @@ reason:
 | What | Why |
 |---|---|
 | Parity recordings with rust-anything (`tests/parity/`, replayed in CI) | Recording claude-mem's hooks and worker runs its real code, which has telemetry on by default and starts its worker; doing that safely needs rust-anything's sandbox, which is not available here. The formats are short and were ported line by line; the checks are hand-written golden tests instead. The importer's fixture is built by claude-mem's own code (`scripts/fixtures/`) |
-| A benchmark against claude-mem (improvement 14) | Same reason: the original was not run. cmr's own numbers are above |
 | Semantic context at UserPromptSubmit (`context.semantic_inject`, off by default in claude-mem too) and `POST /api/context/semantic` | It needs the embedding model in a short-lived hook (about 1 s to load). The setting is accepted and does nothing yet |
 | claude-mem's REST paths for data and search (`/api/search`, `/api/timeline`, `/api/observations`, ...) | Nothing calls them: the MCP server reads SQLite directly, the viewer has its own `/api/v1/viewer/*` routes, and remote clients use `/api/v1/events` and `/api/v1/mcp` |
 | Git-remote project naming and named environments | Path-based naming covers the common case; they can be added as options |
@@ -399,6 +425,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test                            # unit, integration and end-to-end tests
 scripts/e2e.sh                        # the end-to-end test alone, with its output
 scripts/measure.sh                    # the numbers above
+scripts/bench/run.sh                  # cmr against claude-mem, in Docker with no network
 ```
 
 No test uses the network, an API key, `claude -p` or a model download;
