@@ -260,6 +260,7 @@ fn store_outcome(
                     } else {
                         now_ms()
                     }),
+                    expires_at: None,
                 })?;
                 if let Some(t) = &p.tool_use_id {
                     db.link_tool_events(session.id, std::slice::from_ref(t), stored.id)?;

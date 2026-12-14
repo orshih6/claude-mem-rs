@@ -85,7 +85,7 @@ pub fn build_context(db: &Db<'_>, req: &ContextRequest<'_>) -> cmr_storage::Resu
     let pool_len = reinforce::pool_size(count, alpha);
     // Over-fetch, then apply the concept and main-agent filters claude-mem
     // applies in SQL.
-    let fetched = db.recent_observations(req.scope, &types, pool_len * 4 + 20, None)?;
+    let fetched = db.recent_live_observations(req.scope, &types, pool_len * 4 + 20)?;
     let pool: Vec<Observation> = fetched
         .into_iter()
         .filter(|o| o.agent_id.is_none())
@@ -489,6 +489,23 @@ mod tests {
         assert!(c.text.contains("S1 Make things ("));
         assert!(c.text.contains("**Completed**: Things made"));
         assert_eq!(c.observation_ids.len(), 3);
+    }
+
+    #[test]
+    fn expired_rows_leave_the_context() {
+        let store = Store::open_in_memory().unwrap();
+        seed(&store, 3, 10);
+        let db = store.db();
+        // Row 2 ended long ago; row 3 ends far ahead.
+        assert!(db.set_observation_expiry(2, Some("2020-01-01")).unwrap());
+        assert!(db.set_observation_expiry(3, Some("2999-01-01")).unwrap());
+        let mode = Mode::code();
+        let cfg = ContextConfig::default();
+        let scope = ProjectScope::one("proj");
+        let c = build_context(&db, &req(&mode, &cfg, &scope)).unwrap();
+        assert!(!c.text.contains("Changed thing 1"), "{}", c.text);
+        assert!(c.text.contains("Changed thing 2"));
+        assert_eq!(c.observation_ids.len(), 2);
     }
 
     #[test]

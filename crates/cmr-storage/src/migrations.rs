@@ -43,6 +43,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "fts_porter_stemming",
         sql: V4_FTS_PORTER_STEMMING,
     },
+    Migration {
+        version: 5,
+        name: "observation_expiry",
+        sql: V5_OBSERVATION_EXPIRY,
+    },
 ];
 
 /// The newest schema version this build can read and write.
@@ -440,6 +445,13 @@ CREATE VIRTUAL TABLE user_prompts_fts USING fts5 (
     content = 'user_prompts', content_rowid = 'id', tokenize = 'porter unicode61'
 );
 INSERT INTO user_prompts_fts (user_prompts_fts) VALUES ('rebuild');
+"#;
+
+/// An observation can carry an expiry date (as mem0's `expiration_date`):
+/// the last UTC day, `YYYY-MM-DD`, it is shown in search and context. NULL
+/// never expires.
+const V5_OBSERVATION_EXPIRY: &str = r#"
+ALTER TABLE observations ADD COLUMN expires_at TEXT;
 "#;
 
 /// The FTS5 tokenizer of the search indexes (migration 4).

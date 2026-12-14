@@ -36,7 +36,7 @@ pub use error::{Error, Result};
 pub use fts::{FtsHit, FtsQuery, MatchMode};
 pub use legacy::ExtraTable;
 pub use model::*;
-pub use observations::observation_content_hash;
+pub use observations::{not_expired_sql, observation_content_hash, parse_expiry};
 pub use project::ProjectScope;
 pub use queue::{
     EnqueueOutcome, NewWork, QueueStats, RecoveryReport, RetryPolicy, WorkItem, WorkKind,

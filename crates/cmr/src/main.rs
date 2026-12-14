@@ -103,6 +103,22 @@ enum Cmd {
         limit: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// Also find observations past their expiry date.
+        #[arg(long)]
+        include_expired: bool,
+    },
+    /// Hide observations from search and context after a day, or now.
+    /// They stay stored and are still shown by id.
+    Expire {
+        /// Observation ids.
+        #[arg(required = true)]
+        ids: Vec<i64>,
+        /// Last day they are shown (YYYY-MM-DD, UTC). Default: hidden now.
+        #[arg(long, conflicts_with = "never")]
+        after: Option<String>,
+        /// Clear the expiry: shown again, without end.
+        #[arg(long)]
+        never: bool,
     },
     /// Records around an anchor (an id, S<id>, or a time) or a query's best hit.
     Timeline {
@@ -326,6 +342,7 @@ fn main() -> ExitCode {
             order,
             limit,
             offset,
+            include_expired,
         } => result(commands::search(
             data,
             commands::SearchArgs {
@@ -340,8 +357,10 @@ fn main() -> ExitCode {
                 order,
                 limit,
                 offset,
+                include_expired,
             },
         )),
+        Cmd::Expire { ids, after, never } => result(commands::expire(data, &ids, after, never)),
         Cmd::Timeline {
             anchor,
             query,

@@ -230,7 +230,7 @@ tables. Decisions:
 | claude-mem table | What it holds | Decision |
 |---|---|---|
 | `sdk_sessions` | One row per agent session: `content_session_id` (agent's id), `memory_session_id`, project, platform, first prompt, status, prompt counter, cwd | **Keep** as `sessions`. `memory_session_id` is always set (claude-mem fills it later from the SDK). |
-| `observations` | The compressed records, plus sync, reinforcement and dedup columns | **Keep** as `observations` with the same content columns. Sync columns go to `extra` on import. Reinforcement columns (`reinforcement_dates`, `last_reinforced`) were added in migration 3 and are copied (4.11). |
+| `observations` | The compressed records, plus sync, reinforcement and dedup columns | **Keep** as `observations` with the same content columns. Sync columns go to `extra` on import. Reinforcement columns (`reinforcement_dates`, `last_reinforced`) were added in migration 3 and are copied (4.11). **Add** `expires_at` (migration 5, improvement 20); claude-mem has no such column, so imported rows never expire. |
 | `session_summaries` | Summaries | **Keep** as `summaries`. |
 | `user_prompts`, `private_prompt_turns` | Prompts; turns that were entirely private | **Keep**, merged into `user_prompts` with an `is_private` flag. |
 | `observation_files` | Path index | **Keep** with a `kind` (read or modified). |
@@ -279,10 +279,10 @@ get_observations. Decisions:
 
 | Tool | Parameters (claude-mem) | Decision |
 |---|---|---|
-| `search` | `query`, `limit` (20), `project`, `type` (`observations\|sessions\|prompts\|<obs type>`), `obs_type`, `dateStart`, `dateEnd`, `offset`, `orderBy` | **Keep** name, parameters and index format (`\| ID \| Time \| T \| Title \| Read \|` table, `S` and `P` ids). `deep`, `projectId`, `platformSource` dropped. |
+| `search` | `query`, `limit` (20), `project`, `type` (`observations\|sessions\|prompts\|<obs type>`), `obs_type`, `dateStart`, `dateEnd`, `offset`, `orderBy` | **Keep** name, parameters and index format (`\| ID \| Time \| T \| Title \| Read \|` table, `S` and `P` ids). `deep`, `projectId`, `platformSource` dropped. **Add** `include_expired` (improvement 20). |
 | `timeline` | `anchor` (id, `S<id>` or ISO time), `query`, `depth_before`, `depth_after`, `project` | **Keep**. |
 | `get_observations` | `ids` (up to 100), `orderBy`, `limit`, `project` | **Keep**. |
-| `save_memory` | `text`, `title`, `project`, `metadata` | **Keep**. |
+| `save_memory` | `text`, `title`, `project`, `metadata` | **Keep**. **Add** `expires_at` (improvement 20). |
 | `important_workflow` | none: help text | **Keep**. |
 | `get_tool_uses` | `ids`, `limit`, `project` | **Keep**, only when raw capture is on. |
 | `session_start_context` | `project`, `full` | **Keep**. |
@@ -1415,6 +1415,7 @@ Each one is a stated change in behaviour.
 | 17 | Filters that apply | A concept or type filter no longer returns unfiltered summaries and prompts (4.9). |
 | 18 | Reinforcement that happens | claude-mem re-confirms an observation only on a duplicate write, and its cross-session duplicate check is off by default, so with defaults its ACT-R ranking has almost nothing to rank by. cmr also counts a `get_observations` fetch (4.11). |
 | 19 | Keyword search matches word forms | FTS5's `porter` stemmer on top of `unicode61` (migration 4): "migrations" finds "migration", "failed" finds "failing". claude-mem's plain `unicode61` needs the exact form. Only English (ASCII) words are stemmed; Cyrillic and other scripts match as before. The any-word fallback looks up how common a word is by its stem. mem0 stems for its BM25 leg too. |
+| 20 | Memories can expire | Like mem0's `expiration_date`. An observation may carry `expires_at`, the last UTC day (`YYYY-MM-DD`) it is shown. After that day it leaves search (every mode), the session-start context and the file context. It stays stored and is still shown by id (`get_observations` marks it), in the timeline, the viewer and exports. `search` takes `include_expired`. Set it with `save_memory`'s `expires_at` or `cmr expire <ids> [--after DATE \| --never]` (no date hides it at once). A repeat of a note with a date sets the date; a repeat without one keeps it. For facts that stop being true, such as a deploy freeze or a temporary workaround. |
 
 ## 6. Test plan
 

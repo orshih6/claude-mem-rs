@@ -91,6 +91,17 @@ pub struct Observation {
     /// (see `reinforce`). Empty for rows written before migration 3.
     #[serde(default)]
     pub reinforcement_dates: Vec<String>,
+    /// Last UTC day (`YYYY-MM-DD`) the row is shown in search and context;
+    /// `None` never expires (migration 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+impl Observation {
+    /// True when the expiry day is before `today` (`YYYY-MM-DD`, UTC).
+    pub fn is_expired_on(&self, today: &str) -> bool {
+        self.expires_at.as_deref().is_some_and(|d| d < today)
+    }
 }
 
 impl crate::reinforce::Rankable for Observation {
@@ -123,6 +134,8 @@ pub struct NewObservation {
     pub agent_id: Option<String>,
     pub metadata: Option<serde_json::Value>,
     pub created_at_epoch: Option<i64>,
+    /// Last UTC day it is shown (`YYYY-MM-DD`); `None` never expires.
+    pub expires_at: Option<String>,
 }
 
 /// Result of storing an observation.

@@ -273,7 +273,10 @@ fn migration_4_rebuilds_the_search_indexes_with_stemming() {
         .unwrap()
     };
     assert_eq!(hits(&conn, "observations_fts", "migration"), 0);
-    assert_eq!(migrations::migrate(&mut conn).unwrap()[0], 4);
+    assert_eq!(
+        migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..4]).unwrap(),
+        vec![4]
+    );
     // Rows written before the migration are found by other word forms.
     assert_eq!(hits(&conn, "observations_fts", "migration"), 1);
     assert_eq!(hits(&conn, "summaries_fts", "fix build"), 1);
@@ -292,4 +295,22 @@ fn migration_4_rebuilds_the_search_indexes_with_stemming() {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn migration_5_adds_an_empty_expiry() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..4]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, content_session_id, memory_session_id, platform_source, project, status, started_at_epoch)
+           VALUES (1, 'c', 'm', 'claude', 'p', 'active', 1);
+         INSERT INTO observations (memory_session_id, project, type, title, content_hash, created_at_epoch)
+           VALUES ('m', 'p', 'change', 'old row', 'h', 1);",
+    )
+    .unwrap();
+    assert_eq!(migrations::migrate(&mut conn).unwrap(), vec![5]);
+    let e: Option<String> = conn
+        .query_row("SELECT expires_at FROM observations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(e, None);
 }

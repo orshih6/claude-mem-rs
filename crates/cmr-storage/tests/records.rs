@@ -614,3 +614,93 @@ fn duplicates_reinforce_the_stored_row() {
     // A missing row is not an error.
     assert!(!db.reinforce_observation(999_999, t0).unwrap());
 }
+
+/// Expiry (migration 5): an expired row leaves the context queries but
+/// stays stored, listed and readable by id.
+#[test]
+fn expired_observations_leave_context_but_stay_stored() {
+    let store = Store::open_in_memory().unwrap();
+    let db = store.db();
+    let s = session(&db, "c1", "shop");
+    let scope = ProjectScope::one("shop");
+    let mut old = observation(&s, "Deploy freeze", "No deploys this week.");
+    old.files_modified = vec!["src/deploy.rs".into()];
+    old.expires_at = Some("2020-01-31".into());
+    let old = db.insert_observation(&old).unwrap().id;
+    let mut later = observation(&s, "Freeze next year", "Planned.");
+    later.files_modified = vec!["src/deploy.rs".into()];
+    later.expires_at = Some(" 2999-12-31 ".into());
+    let later = db.insert_observation(&later).unwrap().id;
+    let mut plain = observation(&s, "Deploy script", "Runs the release.");
+    plain.files_modified = vec!["src/deploy.rs".into()];
+    let plain = db.insert_observation(&plain).unwrap().id;
+
+    let ids = |v: Vec<cmr_storage::Observation>| {
+        let mut v: Vec<i64> = v.into_iter().map(|o| o.id).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        ids(db.recent_live_observations(&scope, &[], 10).unwrap()),
+        vec![later, plain]
+    );
+    assert_eq!(
+        ids(db
+            .observations_for_file(&scope, "src/deploy.rs", 10)
+            .unwrap()),
+        vec![later, plain]
+    );
+    assert_eq!(
+        ids(db.recent_observations(&scope, &[], 10, None).unwrap()),
+        vec![old, later, plain]
+    );
+    let row = db.observation(old).unwrap().unwrap();
+    assert_eq!(row.expires_at.as_deref(), Some("2020-01-31"));
+    assert!(row.is_expired_on("2020-02-01"));
+    assert!(!row.is_expired_on("2020-01-31"));
+    assert_eq!(
+        db.observation(later)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .as_deref(),
+        Some("2999-12-31"),
+        "trimmed"
+    );
+
+    // Cleared, it is back; set, it goes.
+    assert!(db.set_observation_expiry(old, None).unwrap());
+    assert!(db
+        .set_observation_expiry(plain, Some("2020-01-01"))
+        .unwrap());
+    assert_eq!(
+        ids(db.recent_live_observations(&scope, &[], 10).unwrap()),
+        vec![old, later]
+    );
+    assert!(!db.set_observation_expiry(999, None).unwrap());
+    assert!(matches!(
+        db.set_observation_expiry(old, Some("next week")),
+        Err(Error::Invalid(_))
+    ));
+    let mut bad = observation(&s, "Bad date", "x");
+    bad.expires_at = Some("31/01/2020".into());
+    assert!(matches!(
+        db.insert_observation(&bad),
+        Err(Error::Invalid(_))
+    ));
+
+    // A repeat with an expiry sets it; a repeat without one keeps it.
+    let mut again = observation(&s, "Deploy script", "Runs the release.");
+    again.expires_at = Some("2030-01-01".into());
+    assert_eq!(db.insert_observation(&again).unwrap().id, plain);
+    again.expires_at = None;
+    db.insert_observation(&again).unwrap();
+    assert_eq!(
+        db.observation(plain)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .as_deref(),
+        Some("2030-01-01")
+    );
+}
