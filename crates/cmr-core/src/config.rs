@@ -149,6 +149,11 @@ pub struct ProviderConfig {
     pub command: Option<String>,
     /// For `claude-cli`: extra arguments after the defaults.
     pub extra_args: Vec<String>,
+    /// For `claude-cli`: a file holding an OAuth token (`claude
+    /// setup-token`), passed to the child as `CLAUDE_CODE_OAUTH_TOKEN`. For
+    /// a `claude` whose own stored login is not the one to use. `~/` is
+    /// the home directory. The token is never logged or stored by cmr.
+    pub oauth_token_file: Option<String>,
     pub timeout_secs: Option<u64>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,

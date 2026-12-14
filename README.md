@@ -157,6 +157,17 @@ summaries. They are tried in the order of `provider.chain`.
 | `none` | No model. One observation per tool event (title, facts, files, a cut of the input and output) and a summary from the prompt and what changed. Always works, costs nothing |
 | any `openai-compatible` | A local server: Ollama, llama.cpp `llama-server`, LM Studio, vLLM |
 
+If your `claude` login comes from a token (`claude setup-token`) that your
+shell passes in, the worker does not see it. Point cmr at the file:
+
+```toml
+[provider.claude]
+oauth_token_file = "~/.config/claude-cli/oauth-token"
+```
+
+`cmr worker status` shows `paused: claude` when the provider fails on
+quota or login, and the `generated_by` of new observations is `none`.
+
 Default chain: `["claude", "none"]`. To use no model at all:
 
 ```toml
