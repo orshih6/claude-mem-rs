@@ -817,6 +817,14 @@ Providers and the chain:
   credit (seen on the owner's Mac from 2026-12-08, where the shell adds
   the token in a wrapper) failed with "Credit balance is too low", and
   every item fell back to `none` for days.
+- Similar memories (improvement 21): before an observation job, up to
+  `observer.similar_memories` memories from other sessions of the project
+  are found with the `search` tool's engine and listed in the prompt as
+  `<existing_memories>` (`[N] (type) title: subtitle`). A reply of only
+  `<duplicate_of id="N" />` tags reinforces those memories and links the
+  tool event to them, in the transaction that completes the item. Numbers
+  outside the list are ignored. A search error gives no list, never a
+  failed item.
 - Order of handling for one item: each provider in turn; a paused provider
   is skipped. Bad output is retried once with the schema restated (in the
   model wrapper). Unavailable, timeout, bad output and other errors move to
@@ -1425,6 +1433,7 @@ Each one is a stated change in behaviour.
 | 18 | Reinforcement that happens | claude-mem re-confirms an observation only on a duplicate write, and its cross-session duplicate check is off by default, so with defaults its ACT-R ranking has almost nothing to rank by. cmr also counts a `get_observations` fetch (4.11). |
 | 19 | Keyword search matches word forms | FTS5's `porter` stemmer on top of `unicode61` (migration 4): "migrations" finds "migration", "failed" finds "failing". claude-mem's plain `unicode61` needs the exact form. Only English (ASCII) words are stemmed; Cyrillic and other scripts match as before. The any-word fallback looks up how common a word is by its stem. mem0 stems for its BM25 leg too. |
 | 20 | Memories can expire | Like mem0's `expiration_date`. An observation may carry `expires_at`, the last UTC day (`YYYY-MM-DD`) it is shown. After that day it leaves search (every mode), the session-start context and the file context. It stays stored and is still shown by id (`get_observations` marks it), in the timeline, the viewer and exports. `search` takes `include_expired`. Set it with `save_memory`'s `expires_at` or `cmr expire <ids> [--after DATE \| --never]` (no date hides it at once). A repeat of a note with a date sets the date; a repeat without one keeps it. For facts that stop being true, such as a deploy freeze or a temporary workaround. |
+| 21 | The observer sees similar memories from earlier sessions | Like mem0, which shows its extractor the existing memories most like the new input. Before a tool event is compressed, the worker searches the project (the `search` tool's keyword and vector search, the event's input as the query) and lists up to `observer.similar_memories` (default 8) memories from other sessions, numbered from 1 (mem0 also numbers them, so the model cannot make up ids). If the event only repeats one, the model answers `<duplicate_of id="N" />`: that memory is reinforced (4.11) and the tool event linked to it, and no near-copy is stored. New observations in the same reply win. claude-mem only lists the session's own titles, so the same fact is stored again in every session. With 0 the prompt is claude-mem's. |
 
 ## 6. Test plan
 

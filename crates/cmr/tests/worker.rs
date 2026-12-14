@@ -281,3 +281,85 @@ fn worker_exits_when_idle() {
     env.wait_for(15, "idle exit", || !env.worker_running());
     assert!(!env.data.join("worker.json").exists());
 }
+
+/// mem0-style duplicate check: a later session's event that repeats a
+/// memory is answered with `<duplicate_of id="N" />`. The old memory is
+/// reinforced and no near-copy is stored; a new event is still recorded.
+#[test]
+fn a_repeat_from_an_earlier_session_reinforces_instead_of_copying() {
+    let stub = StubServer::start_dedup();
+    let env = Env::new(&stub_config(&stub.base_url, 1));
+    let event = |session: &str, n: usize, cmd: &str| {
+        serde_json::json!({
+            "session_id": session,
+            "cwd": env.project,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": cmd},
+            "tool_response": {"stdout": "ok", "stderr": ""},
+            "tool_use_id": format!("toolu_{session}_{n}"),
+        })
+        .to_string()
+    };
+    env.hook_raw("PostToolUse", &event("sess-a", 1, "cargo test -p billing"));
+    env.wait_for(20, "the first observation", || {
+        env.count("SELECT COUNT(*) FROM observations") == 1
+    });
+    // Make its history old, so a reinforcement today shows.
+    env.db()
+        .execute_batch("UPDATE observations SET reinforcement_dates = '[\"2020-01-01\"]'")
+        .unwrap();
+
+    // Another session runs the same command: a repeat.
+    env.hook_raw("PostToolUse", &event("sess-b", 1, "cargo test -p billing"));
+    env.wait_for(20, "the repeat to be handled", || env.open_items() == 0);
+    assert_eq!(env.count("SELECT COUNT(*) FROM observations"), 1);
+    let dates: String = env
+        .db()
+        .query_row("SELECT reinforcement_dates FROM observations", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(dates.starts_with("[\"2020-01-01\",\"20"), "{dates}");
+    let prompt = stub.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        prompt.contains("<existing_memories>\n[1] (discovery) Stub saw Bash cargo test -p billing"),
+        "{prompt}"
+    );
+
+    // Something new in that session is still recorded.
+    env.hook_raw("PostToolUse", &event("sess-b", 2, "cargo build --release"));
+    env.wait_for(20, "the new observation", || {
+        env.count("SELECT COUNT(*) FROM observations") == 2
+    });
+    assert_eq!(
+        env.count("SELECT COUNT(*) FROM pending_work WHERE status = 'failed'"),
+        0
+    );
+
+    // With observer.similar_memories = 0 there is no list.
+    let stub2 = StubServer::start_dedup();
+    let env2 = Env::new(&(stub_config(&stub2.base_url, 1) + "[observer]\nsimilar_memories = 0\n"));
+    let e = |s: &str, n| {
+        serde_json::json!({"session_id": s, "cwd": env2.project, "hook_event_name": "PostToolUse",
+            "tool_name": "Bash", "tool_input": {"command": "make"}, "tool_response": "ok",
+            "tool_use_id": format!("t{s}{n}")})
+        .to_string()
+    };
+    env2.hook_raw("PostToolUse", &e("a", 1));
+    env2.wait_for(20, "one", || {
+        env2.count("SELECT COUNT(*) FROM observations") == 1
+    });
+    env2.hook_raw("PostToolUse", &e("b", 1));
+    env2.wait_for(20, "two", || {
+        env2.count("SELECT COUNT(*) FROM observations") == 2
+    });
+    assert!(!stub2
+        .prompts
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p.contains("existing_memories")));
+    assert!(env.run(&["worker", "stop"]).status.success());
+    assert!(env2.run(&["worker", "stop"]).status.success());
+}

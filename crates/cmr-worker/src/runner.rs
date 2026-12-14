@@ -18,7 +18,8 @@ use crate::{log, WorkerState};
 
 /// What the chain produced for an item.
 enum Outcome {
-    Observed(Observed, String),
+    /// With the ids of the similar memories shown to the model, in order.
+    Observed(Observed, String, Vec<i64>),
     Summarized(Summarized, String),
 }
 
@@ -222,7 +223,27 @@ fn store_outcome(
     owner: &str,
 ) -> cmr_storage::Result<()> {
     match outcome {
-        Outcome::Observed(Observed::Observations(list), by) => {
+        Outcome::Observed(Observed::Duplicates(refs), _, shown) => {
+            // The event repeats memories from earlier sessions: re-confirm
+            // them (ACT-R reinforcement) instead of storing a near-copy.
+            let p: ObservationPayload =
+                serde_json::from_value(item.payload.clone()).unwrap_or_default();
+            let at = if p.occurred_at_epoch > 0 {
+                p.occurred_at_epoch
+            } else {
+                now_ms()
+            };
+            for n in refs {
+                let Some(&id) = shown.get((n as usize).wrapping_sub(1)) else {
+                    continue;
+                };
+                db.reinforce_observation(id, at)?;
+                if let Some(t) = &p.tool_use_id {
+                    db.link_tool_events(session.id, std::slice::from_ref(t), id)?;
+                }
+            }
+        }
+        Outcome::Observed(Observed::Observations(list), by, _) => {
             let p: ObservationPayload =
                 serde_json::from_value(item.payload.clone()).unwrap_or_default();
             for o in list {
@@ -302,7 +323,7 @@ fn store_outcome(
                 created_at_epoch: None,
             })?;
         }
-        Outcome::Observed(Observed::Skipped(_), _)
+        Outcome::Observed(Observed::Skipped(_), _, _)
         | Outcome::Summarized(Summarized::Skipped(_), _) => {}
     }
     db.complete_work(item.id, owner)
@@ -339,6 +360,7 @@ async fn observe(
     })
     .await
     .map_err(|e| Failure::Fail(e.to_string()))?;
+    let similar = similar_memories(state, session, &p).await;
     let job = ObservationJob {
         project: session.project.clone(),
         user_request: request.or_else(|| session.user_prompt.clone()),
@@ -350,14 +372,114 @@ async fn observe(
         occurred_at_epoch: p.occurred_at_epoch,
         recent_titles: recent,
         files_already_read: read,
+        similar_memories: similar.iter().map(|(_, line)| line.clone()).collect(),
         restate_schema: false,
     };
+    let similar_ids: Vec<i64> = similar.iter().map(|(id, _)| *id).collect();
     run_chain(state, |c| {
         let job = job.clone();
         async move { c.observe(&job).await }
     })
     .await
-    .map(|(o, by)| Outcome::Observed(o, by))
+    .map(|(o, by)| Outcome::Observed(o, by, similar_ids))
+}
+
+/// The project's memories from earlier sessions most like this tool event,
+/// as `(id, "(type) title: subtitle")`. Found with the same search as the
+/// `search` tool (keyword, plus vectors when the model is fetched), with the
+/// event's input as the query. A search error gives none: the event is
+/// still compressed, only without the list.
+async fn similar_memories(
+    state: &Arc<WorkerState>,
+    session: &Session,
+    p: &ObservationPayload,
+) -> Vec<(i64, String)> {
+    let k = state.config.observer.similar_memories;
+    if k == 0 {
+        return Vec::new();
+    }
+    let query = similarity_query(&p.tool_name, &p.tool_input, &p.tool_response);
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+    let st = state.clone();
+    let project = session.project.clone();
+    let msid = session.memory_session_id.clone();
+    let options = cmr_search::SearchOptions {
+        recency_days: state.config.search.recency_days,
+        min_similarity: state.config.search.min_similarity,
+    };
+    let found = with_db(state, move |s| {
+        let embedder = st.query_embedder();
+        let mut searcher = cmr_search::Searcher::new(s.db(), embedder.as_deref());
+        searcher.options = options;
+        let mut req = cmr_search::SearchRequest::new(
+            Some(query),
+            cmr_search::Filters::new(cmr_storage::ProjectScope::one(project)),
+        );
+        req.categories = cmr_search::Categories {
+            observations: true,
+            summaries: false,
+            prompts: false,
+        };
+        // This session's own memories are listed by title already.
+        req.limit = k * 3;
+        let r = searcher.search(&req).map_err(cmr_storage::Error::Invalid)?;
+        Ok(r.observations
+            .into_iter()
+            .filter(|o| o.memory_session_id != msid)
+            .take(k)
+            .map(|o| (o.id, memory_line(&o)))
+            .collect::<Vec<_>>())
+    })
+    .await;
+    match found {
+        Ok(v) => v,
+        Err(e) => {
+            log(&format!("similar memories: {e}"));
+            Vec::new()
+        }
+    }
+}
+
+/// `(type) title: subtitle`, each part cut to fit one short line.
+fn memory_line(o: &cmr_storage::Observation) -> String {
+    let cut = |s: &str, n: usize| -> String {
+        let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if one.chars().count() > n {
+            format!("{}...", one.chars().take(n).collect::<String>())
+        } else {
+            one
+        }
+    };
+    let title = cut(o.title.as_deref().unwrap_or(""), 140);
+    match o.subtitle.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(sub) => format!("({}) {title}: {}", o.obs_type, cut(sub, 140)),
+        None => format!("({}) {title}", o.obs_type),
+    }
+}
+
+/// Search text for a tool event: the tool, the string values of its input,
+/// and the start of its output.
+fn similarity_query(tool: &str, input: &serde_json::Value, output: &serde_json::Value) -> String {
+    fn strings(v: &serde_json::Value, out: &mut Vec<String>, depth: usize) {
+        if depth > 4 {
+            return;
+        }
+        match v {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, out, depth + 1)),
+            serde_json::Value::Object(m) => m.values().for_each(|x| strings(x, out, depth + 1)),
+            _ => {}
+        }
+    }
+    let cut =
+        |parts: Vec<String>, n: usize| -> String { parts.join(" ").chars().take(n).collect() };
+    let mut a = Vec::new();
+    strings(input, &mut a, 0);
+    let mut b = Vec::new();
+    strings(output, &mut b, 0);
+    format!("{tool} {} {}", cut(a, 400), cut(b, 200))
 }
 
 async fn summarize(
