@@ -210,6 +210,7 @@ pub fn context_text(
             mode: &env.mode,
             config: &env.config.context,
             failed_items: failed,
+            now_ms: None,
         },
     )
     .map_err(|e| e.to_string())?;

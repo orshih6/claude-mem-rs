@@ -676,7 +676,13 @@ fn get_observations(ctx: &ToolContext, args: &Map<String, Value>) -> Result<Tool
     if let Some(l) = limit {
         obs.truncate(l);
     }
-    let _ = db.bump_relevance(&obs.iter().map(|o| o.id).collect::<Vec<_>>());
+    let fetched: Vec<i64> = obs.iter().map(|o| o.id).collect();
+    let _ = db.bump_relevance(&fetched);
+    // Asking for an observation's details is a use of it: an ACT-R
+    // re-confirmation (design 4.11). Search hits and context rows are not.
+    if ctx.config.context.reinforce_on_fetch {
+        let _ = db.reinforce_observations(&fetched, cmr_storage::now_ms());
+    }
     Ok(ToolResult::ok(bounded(
         &observation_details(&obs),
         MAX_OBSERVATION_TEXT_BYTES,
