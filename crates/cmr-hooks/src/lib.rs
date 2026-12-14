@@ -146,8 +146,11 @@ pub fn run(env: &HookEnv, kind: HookKind, stdin: &str) -> HookResult {
             env.log(&format!("{kind:?}: {e}"));
             HookResult::noop(kind)
         }
-        Err(_) => {
-            env.log(&format!("{kind:?}: panic"));
+        Err(p) => {
+            env.log(&format!(
+                "{kind:?}: panic: {}",
+                cmr_core::panic_message(p.as_ref())
+            ));
             HookResult::noop(kind)
         }
     };

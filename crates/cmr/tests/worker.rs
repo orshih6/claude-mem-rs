@@ -238,6 +238,40 @@ fn quota_pauses_the_provider_and_falls_back() {
 }
 
 #[test]
+fn a_panicking_item_fails_alone_and_the_queue_goes_on() {
+    // On 2026-12-04 one item panicked every runner; the worker kept
+    // answering, hooks only nudged it, and the queue expired unprocessed.
+    let stub = StubServer::start(Duration::ZERO, 200);
+    let cfg = stub_config(&stub.base_url, 1).replace("[queue]\n", "[queue]\nmax_attempts = 1\n")
+        + "autostart = false\n";
+    let mut env = Env::new(&cfg);
+    env.extra_env
+        .push(("CMR_TEST_PANIC_ON_TOOL".into(), "Explode".into()));
+    let mut bad: serde_json::Value = serde_json::from_str(&bash_event(&env, 0)).unwrap();
+    bad["tool_name"] = "Explode".into();
+    env.hook_raw("PostToolUse", &bad.to_string());
+    for n in 1..4 {
+        env.hook_raw("PostToolUse", &bash_event(&env, n));
+    }
+    assert_eq!(env.open_items(), 4);
+    assert!(env.run(&["worker", "start"]).status.success());
+    env.wait_for(30, "the good items", || {
+        env.count("SELECT COUNT(*) FROM observations") == 3
+    });
+    // The bad item fails with the panic's text; the worker still runs.
+    env.wait_for(30, "the bad item to fail", || {
+        env.count("SELECT COUNT(*) FROM pending_work WHERE status = 'failed' AND last_error LIKE 'panic: test panic on Explode%'") == 1
+    });
+    assert!(env.worker_running());
+    // And it still works new events.
+    env.hook_raw("PostToolUse", &bash_event(&env, 9));
+    env.wait_for(30, "a new item", || {
+        env.count("SELECT COUNT(*) FROM observations") == 4
+    });
+    assert!(env.run(&["worker", "stop"]).status.success());
+}
+
+#[test]
 fn worker_exits_when_idle() {
     let env = Env::new("[provider]\nchain = [\"none\"]\n[worker]\nidle_exit_secs = 1\n");
     env.hook_raw("PostToolUse", &bash_event(&env, 1));

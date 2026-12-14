@@ -22,3 +22,14 @@ pub use paths::DataDir;
 pub const INTERNAL_ENV: &str = "CMR_INTERNAL";
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The text of a caught panic, for the log.
+pub fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = p.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = p.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown".into()
+    }
+}

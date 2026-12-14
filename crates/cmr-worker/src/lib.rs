@@ -225,9 +225,17 @@ async fn serve(data: DataDir, config: Config, token: String) -> Result<(), Start
 
     let mut runners = Vec::new();
     for n in 0..state.config.queue.concurrency {
-        runners.push(tokio::spawn(runner::run_loop(state.clone(), n)));
+        runners.push(watched(
+            &state,
+            format!("runner {n}"),
+            runner::run_loop(state.clone(), n),
+        ));
     }
-    runners.push(tokio::spawn(embed::run_loop(state.clone())));
+    runners.push(watched(
+        &state,
+        "embedder".into(),
+        embed::run_loop(state.clone()),
+    ));
     let server = tokio::spawn(http::serve(state.clone(), listener));
     tokio::spawn(idle_monitor(state.clone()));
     tokio::spawn(signals(state.clone()));
@@ -245,6 +253,26 @@ async fn serve(data: DataDir, config: Config, token: String) -> Result<(), Start
     server.abort();
     log("stopped");
     Ok(())
+}
+
+/// Spawns a background loop. If it ever panics the worker stops, so the
+/// next hook starts a fresh one: a worker that answers but no longer works
+/// its queue would make hooks wait on it until every item expires.
+fn watched(
+    state: &Arc<WorkerState>,
+    name: String,
+    fut: impl std::future::Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = tokio::spawn(fut).await {
+            if e.is_panic() {
+                let msg = cmr_core::panic_message(e.into_panic().as_ref());
+                log(&format!("{name} panicked ({msg}); stopping the worker"));
+                state.request_shutdown();
+            }
+        }
+    })
 }
 
 async fn futures_join(handles: Vec<tokio::task::JoinHandle<()>>) {

@@ -834,6 +834,14 @@ Worker:
   `lease_secs` while a provider works. On shutdown an item in progress is
   released and its provider future is dropped, which kills a `claude -p`
   child (`kill_on_drop`).
+- A panic while an item is processed fails that item (it counts as an
+  attempt, and `last_error` is `panic: ...`). The runner goes on with the
+  next item. If a runner or the embedder loop still panics, the worker logs
+  it and stops, so the next hook starts a fresh one. Before this, one item
+  panicked every runner on 2026-12-04 (a string cut inside a character at
+  byte 256). The worker kept answering, so hooks only nudged it, and about
+  4,400 items expired unprocessed two days later. `cmr queue retry` puts
+  such items back with a new age.
 - Idle exit: `idle_exit_secs` (seconds, so tests can use 1; the design said
   minutes) with no open queue items and no nudges, events or context
   requests. Status and health calls do not keep the worker alive.
