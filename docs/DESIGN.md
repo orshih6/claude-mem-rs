@@ -1367,6 +1367,21 @@ scores and rankings are kept as the fixture of
 `crates/cmr-storage/tests/reinforce_parity.rs`: every score matches to
 1e-12 and every ranking in exact order.
 
+**Cost.** `scripts/bench/run.sh` with `CMR_BIN` (a local Linux build) adds
+a SessionStart run with alpha 1 in both tools. Both `main` and this change
+were built the same way (thin LTO: fat LTO does not fit in the 2 GB Docker
+Desktop VM), mean of 3 runs, 2026-12-14:
+
+| What | cmr before | cmr after | claude-mem |
+|---|---|---|---|
+| SessionStart hook | 2.3 ms | 2.5 ms | 70.6 ms |
+| SessionStart hook, alpha 1 | | 2.2 ms | 73.5 ms |
+| Worker memory, idle | 9.1 MiB | 9.2 MiB | 159 MiB |
+
+The differences in cmr are within run-to-run noise. With 200 observations
+the pool is the whole project, so this is the most ranking work the
+benchmark can ask for.
+
 ## 5. Improvements over claude-mem
 
 Each one is a stated change in behaviour.
