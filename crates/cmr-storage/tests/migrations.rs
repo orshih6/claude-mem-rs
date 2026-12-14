@@ -175,7 +175,10 @@ fn migration_2_keeps_prompts_and_relaxes_imported_turns() {
            VALUES (42, 7, 'c', 1, 'find the zebra bug', 1);",
     )
     .unwrap();
-    assert_eq!(migrations::migrate(&mut conn).unwrap(), vec![2]);
+    assert_eq!(
+        migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..2]).unwrap(),
+        vec![2]
+    );
     let (id, text): (i64, String) = conn
         .query_row(
             "SELECT p.id, p.prompt_text FROM user_prompts_fts f JOIN user_prompts p ON p.id = f.rowid
@@ -217,4 +220,28 @@ fn migration_2_keeps_prompts_and_relaxes_imported_turns() {
         [],
     )
     .unwrap();
+}
+
+/// Migration 3 adds the reinforcement columns; existing rows keep NULL and
+/// read as an empty history.
+#[test]
+fn migration_3_adds_reinforcement_columns() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..2]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, content_session_id, memory_session_id, platform_source, project, status, started_at_epoch)
+           VALUES (1, 'c', 'm', 'claude', 'p', 'active', 1);
+         INSERT INTO observations (memory_session_id, project, type, title, content_hash, created_at_epoch)
+           VALUES ('m', 'p', 'change', 'old row', 'h', 1);",
+    )
+    .unwrap();
+    assert_eq!(migrations::migrate(&mut conn).unwrap(), vec![3]);
+    let (dates, last): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT reinforcement_dates, last_reinforced FROM observations",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((dates, last), (None, None));
 }

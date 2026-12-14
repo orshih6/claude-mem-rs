@@ -21,6 +21,7 @@ mod observations;
 mod project;
 mod prompts;
 pub mod queue;
+pub mod reinforce;
 mod sessions;
 mod summaries;
 mod tool_events;

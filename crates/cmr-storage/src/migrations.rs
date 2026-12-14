@@ -33,6 +33,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "user_prompts_source_key",
         sql: V2_USER_PROMPTS_SOURCE_KEY,
     },
+    Migration {
+        version: 3,
+        name: "observation_reinforcement",
+        sql: V3_OBSERVATION_REINFORCEMENT,
+    },
 ];
 
 /// The newest schema version this build can read and write.
@@ -391,4 +396,14 @@ CREATE TRIGGER user_prompts_fts_au AFTER UPDATE OF prompt_text ON user_prompts B
     INSERT INTO user_prompts_fts (user_prompts_fts, rowid, prompt_text) VALUES ('delete', old.id, old.prompt_text);
     INSERT INTO user_prompts_fts (rowid, prompt_text) VALUES (new.id, new.prompt_text);
 END;
+"#;
+
+/// ACT-R reinforcement history, the same two columns as claude-mem
+/// (`SessionStore.ts`, `reinforcement_dates` / `last_reinforced`): a JSON list
+/// of UTC `YYYY-MM-DD` days the observation was re-confirmed, at most 10, and
+/// the newest of them. Existing rows keep NULL: the creation day is never
+/// counted as a reinforcement, so NULL and `["<creation day>"]` rank the same.
+const V3_OBSERVATION_REINFORCEMENT: &str = r#"
+ALTER TABLE observations ADD COLUMN reinforcement_dates TEXT;
+ALTER TABLE observations ADD COLUMN last_reinforced TEXT;
 "#;

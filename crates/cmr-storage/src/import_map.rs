@@ -75,6 +75,8 @@ pub const TABLES: &[(&str, Target)] = &[
                 ("occurrence_count", "occurrence_count"),
                 ("relevance_count", "relevance_count"),
                 ("created_at_epoch", "created_at_epoch"),
+                ("reinforcement_dates", "reinforcement_dates"),
+                ("last_reinforced", "last_reinforced"),
             ],
         },
     ),
