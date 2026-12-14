@@ -329,7 +329,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cmr"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "clap",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "cmr-storage",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-hooks"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cmr-core",
  "cmr-storage",
@@ -377,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-import"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cmr-core",
  "cmr-storage",
@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cmr-core",
  "cmr-hooks",
@@ -402,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-providers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -417,7 +417,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-search"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "cmr-core",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-storage"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "hex",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-viewer"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cmr-search",
  "cmr-storage",
@@ -460,7 +460,7 @@ dependencies = [
 
 [[package]]
 name = "cmr-worker"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
