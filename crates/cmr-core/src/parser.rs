@@ -398,9 +398,50 @@ pub fn parse_agent_xml(raw: &str, type_ids: &[String], first_type: &str) -> Pars
     }
 }
 
+/// The numbers in `<duplicate_of id="N" />` tags, in order, without
+/// repeats. The prompt numbers similar memories from 1; a tag outside
+/// CDATA or a comment counts.
+pub fn parse_duplicate_refs(raw: &str) -> Vec<u32> {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let masked = mask_literal_markup(raw);
+    let mut out = Vec::new();
+    for c in re(
+        &R,
+        r#"(?i)<duplicate_of\s+id\s*=\s*(?:"\s*(\d+)\s*"|'\s*(\d+)\s*'|(\d+))\s*/?>"#,
+    )
+    .captures_iter(&masked)
+    {
+        let n = c
+            .get(1)
+            .or_else(|| c.get(2))
+            .or_else(|| c.get(3))
+            .and_then(|m| m.as_str().parse::<u32>().ok());
+        if let Some(n) = n {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_refs() {
+        assert_eq!(parse_duplicate_refs(r#"<duplicate_of id="3" />"#), vec![3]);
+        assert_eq!(
+            parse_duplicate_refs(
+                "<duplicate_of id='2'/>\n<DUPLICATE_OF ID=5>\n<duplicate_of id=\" 2 \" />"
+            ),
+            vec![2, 5]
+        );
+        assert!(parse_duplicate_refs("<!-- <duplicate_of id=\"1\" /> -->").is_empty());
+        assert!(parse_duplicate_refs("<duplicate_of id=\"x\" />").is_empty());
+        assert!(parse_duplicate_refs("no tags").is_empty());
+    }
 
     fn types() -> Vec<String> {
         crate::mode::Mode::code().type_ids()

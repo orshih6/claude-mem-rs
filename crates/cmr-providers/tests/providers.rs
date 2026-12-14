@@ -454,3 +454,69 @@ async fn claude_cli_passes_the_oauth_token_file() {
         ""
     );
 }
+
+/// mem0-style duplicates: with similar memories shown, `<duplicate_of />`
+/// names them; numbers outside the list are ignored; new observations win;
+/// without a list the tag means nothing (asked again, then bad output).
+#[tokio::test]
+async fn duplicate_of_names_a_shown_memory() {
+    let with_list = || ObservationJob {
+        similar_memories: vec!["(discovery) A".into(), "(change) B".into()],
+        ..job()
+    };
+    let (base, s) = stub(vec![(200, "<duplicate_of id=\"2\" />")], Duration::ZERO).await;
+    let c = compressor(&base, Duration::from_secs(5));
+    assert_eq!(
+        c.observe(&with_list()).await.unwrap(),
+        Observed::Duplicates(vec![2])
+    );
+    let prompt = s.last_body.lock().unwrap()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(prompt
+        .contains("<existing_memories>\n[1] (discovery) A\n[2] (change) B\n</existing_memories>"));
+    assert!(prompt.contains("or <duplicate_of id=\"N\" /> if it only repeats"));
+
+    // A number not in the list is not a duplicate; with a skip it skips.
+    let (base, _) = stub(
+        vec![(
+            200,
+            "<duplicate_of id=\"7\" /><skip_summary reason=\"noise\" />",
+        )],
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(
+        compressor(&base, Duration::from_secs(5))
+            .observe(&with_list())
+            .await
+            .unwrap(),
+        Observed::Skipped(Some("noise".into()))
+    );
+
+    // Observations and a duplicate tag together: the observations count.
+    let both = format!("<duplicate_of id=\"1\" />{GOOD_OBS}");
+    let (base, _) = stub(vec![(200, both.as_str())], Duration::ZERO).await;
+    assert!(matches!(
+        compressor(&base, Duration::from_secs(5))
+            .observe(&with_list())
+            .await
+            .unwrap(),
+        Observed::Observations(_)
+    ));
+
+    // No list: the tag is not an answer, and the prompt has no list.
+    let (base, s) = stub(vec![(200, "<duplicate_of id=\"1\" />")], Duration::ZERO).await;
+    assert!(matches!(
+        compressor(&base, Duration::from_secs(5))
+            .observe(&job())
+            .await,
+        Err(ProviderError::BadOutput(_))
+    ));
+    let prompt = s.last_body.lock().unwrap()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!prompt.contains("existing_memories") && !prompt.contains("duplicate_of"));
+}

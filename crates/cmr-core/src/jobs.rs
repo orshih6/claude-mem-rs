@@ -45,6 +45,10 @@ pub struct ObservationJob {
     pub recent_titles: Vec<String>,
     /// Files this session already read (the `none` provider skips re-reads).
     pub files_already_read: Vec<String>,
+    /// One line per memory from earlier sessions that looks like this event
+    /// (`(type) title: subtitle`). The prompt numbers them from 1, and the
+    /// model may answer `<duplicate_of id="N" />` instead of a copy.
+    pub similar_memories: Vec<String>,
     /// Ask the model to restate the schema (after a reply that drifted).
     pub restate_schema: bool,
 }

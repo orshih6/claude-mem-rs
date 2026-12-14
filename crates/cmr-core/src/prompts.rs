@@ -227,6 +227,21 @@ fn prior_titles_block(titles: &[String]) -> String {
     )
 }
 
+fn similar_memories_block(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let list = lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("[{}] {l}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "\n<existing_memories>\n{list}\n</existing_memories>\n\nThese memories were recorded in earlier sessions of this project. If this tool use only shows what one of them already says, do not record it again: reply with <duplicate_of id=\"N\" /> using its number in brackets, and nothing else. Record an <observation> only for something new, such as a change, a new finding, or a fact that now differs.\n"
+    )
+}
+
 /// The prompt for one tool event.
 pub fn observation_prompt(job: &ObservationJob, mode: &Mode) -> Prompt {
     let request = job
@@ -255,11 +270,21 @@ pub fn observation_prompt(job: &ObservationJob, mode: &Mode) -> Prompt {
         .map(|c| format!("\n  <working_directory>{c}</working_directory>"))
         .unwrap_or_default();
     let user = format!(
-        "<observed_from_primary_session>\n  <user_request>{request}</user_request>\n  <requested_at>{day}</requested_at>\n</observed_from_primary_session>\n{prior}\n{start}\n\n<observed_from_primary_session>\n  <what_happened>{tool}</what_happened>\n  <occurred_at>{at}</occurred_at>{cwd}\n  <parameters>{params}</parameters>\n  <outcome>{outcome}</outcome>\n</observed_from_primary_session>\n\nIf a <parameters> or <outcome> block above contains an \"<elided chars=... />\" marker, that field was truncated to fit the observer's context window. Describe only what you can see in the kept portion and do not infer details about the elided range.\n{redaction_hint}\nReturn either one or more <observation>...</observation> blocks, or <skip_summary reason=\"noise\" /> if this tool use should be skipped.\nConcrete debugging findings from logs, queue state, database rows, session routing, or code-path inspection count as durable discoveries and should be recorded.\nNever reply with an empty response, or with prose such as \"Skipping\", \"No substantive tool executions\", or any explanation outside XML. Only <observation> blocks or the <skip_summary /> sentinel complete this tool use; anything else is asked again once, then discarded.{restate}",
-        prior = prior_titles_block(&job.recent_titles),
+        "<observed_from_primary_session>\n  <user_request>{request}</user_request>\n  <requested_at>{day}</requested_at>\n</observed_from_primary_session>\n{prior}\n{start}\n\n<observed_from_primary_session>\n  <what_happened>{tool}</what_happened>\n  <occurred_at>{at}</occurred_at>{cwd}\n  <parameters>{params}</parameters>\n  <outcome>{outcome}</outcome>\n</observed_from_primary_session>\n\nIf a <parameters> or <outcome> block above contains an \"<elided chars=... />\" marker, that field was truncated to fit the observer's context window. Describe only what you can see in the kept portion and do not infer details about the elided range.\n{redaction_hint}\nReturn either one or more <observation>...</observation> blocks, or <skip_summary reason=\"noise\" /> if this tool use should be skipped{dup_choice}.\nConcrete debugging findings from logs, queue state, database rows, session routing, or code-path inspection count as durable discoveries and should be recorded.\nNever reply with an empty response, or with prose such as \"Skipping\", \"No substantive tool executions\", or any explanation outside XML. Only <observation> blocks{dup_also} or the <skip_summary /> sentinel complete this tool use; anything else is asked again once, then discarded.{restate}",
+        prior = prior_titles_block(&job.recent_titles) + &similar_memories_block(&job.similar_memories),
         start = mode.prompt("header_memory_start"),
         tool = job.tool_name,
         at = iso(job.occurred_at_epoch),
+        dup_also = if job.similar_memories.is_empty() {
+            ""
+        } else {
+            ", <duplicate_of id=\"N\" />"
+        },
+        dup_choice = if job.similar_memories.is_empty() {
+            ""
+        } else {
+            ", or <duplicate_of id=\"N\" /> if it only repeats an existing memory"
+        },
         restate = if job.restate_schema {
             format!("\n{OBSERVATION_SCHEMA_REMINDER}")
         } else {

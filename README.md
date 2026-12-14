@@ -59,6 +59,7 @@ behind every decision, is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Improved** | Every API route except health needs a token; the viewer uses an HttpOnly cookie; Origin and Host are checked | claude-mem's API trusts any local process or web page |
 | **Improved** | Per-project isolation is an API rule: every read takes a project scope, and an empty scope sees nothing | No accidental cross-project leaks |
 | **Improved** | Keyword search stems English words (FTS5 `porter`): "migrations" finds "migration" | Fewer misses on a different word form; other scripts match as before |
+| **Improved** | A repeat from an earlier session re-confirms the old memory instead of saving a near-copy (`observer.similar_memories`) | Less noise in search and context; claude-mem stores the same fact again every session |
 | **Added** | Memories can expire: `save_memory`'s `expires_at` or `cmr expire`; after that day a memory leaves search and context but stays stored | For facts that stop being true, such as a deploy freeze |
 | **Improved** | Deletes remove rows, index entries and vectors, then compact the file | Deleted text is gone from disk |
 | **Improved** | No orphan or zombie processes: one lock per data directory, no long-lived children, idle exit on by default | claude-mem needs an orphan sweep and port reclaim |
@@ -145,6 +146,19 @@ Claude fetches it with `get_observations` (`context.reinforce_on_fetch`,
 default on; claude-mem counts only repeats). At most one re-confirmation a
 day counts, and the last ten days are kept. Details in
 [docs/DESIGN.md](docs/DESIGN.md) 4.11.
+
+### Duplicate check
+
+Before a tool call is turned into an observation, cmr finds the memories
+from earlier sessions that look most like it and shows them to the model,
+as mem0 does. If the call only repeats one of them, the model says so, and
+cmr re-confirms that memory instead of saving a near-copy. Something new is
+still saved.
+
+```toml
+[observer]
+similar_memories = 8   # how many to show; 0 turns the check off
+```
 
 ## Providers
 

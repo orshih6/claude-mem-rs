@@ -211,6 +211,9 @@ struct StubState {
     prompts: Arc<Mutex<Vec<String>>>,
     delay: Duration,
     status: u16,
+    /// Answer `<duplicate_of id="N" />` when the prompt lists a memory with
+    /// the title this event would get (a model that spots repeats).
+    dedup: bool,
 }
 
 async fn stub_handler(
@@ -250,8 +253,26 @@ async fn stub_handler(
             .and_then(|s| s.split('"').next())
             .unwrap_or("")
             .to_string();
+        let title = format!("Stub saw {tool} {arg}");
+        let listed = user
+            .split("<existing_memories>")
+            .nth(1)
+            .and_then(|s| s.split("</existing_memories>").next())
+            .unwrap_or("")
+            .lines()
+            .find(|l| l.ends_with(&format!(") {title}")))
+            .and_then(|l| l.strip_prefix('['))
+            .and_then(|l| l.split(']').next())
+            .map(str::to_string);
+        if let (true, Some(n)) = (s.dedup, listed) {
+            return axum::Json(
+                serde_json::json!({"choices": [{"message": {"role": "assistant",
+                "content": format!("<duplicate_of id=\"{n}\" />")}}]}),
+            )
+            .into_response();
+        }
         format!(
-            "<observation><type>discovery</type><title>Stub saw {tool} {arg}</title><narrative>The stub model observed {tool}.</narrative><concepts><concept>how-it-works</concept></concepts></observation>"
+            "<observation><type>discovery</type><title>{title}</title><narrative>The stub model observed {tool}.</narrative><concepts><concept>how-it-works</concept></concepts></observation>"
         )
     };
     axum::Json(
@@ -262,6 +283,15 @@ async fn stub_handler(
 
 impl StubServer {
     pub fn start(delay: Duration, status: u16) -> StubServer {
+        Self::start_with(delay, status, false)
+    }
+
+    /// A stub that answers `<duplicate_of />` for events it already saw.
+    pub fn start_dedup() -> StubServer {
+        Self::start_with(Duration::ZERO, 200, true)
+    }
+
+    fn start_with(delay: Duration, status: u16, dedup: bool) -> StubServer {
         let calls = Arc::new(AtomicUsize::new(0));
         let prompts = Arc::new(Mutex::new(Vec::new()));
         let state = StubState {
@@ -269,6 +299,7 @@ impl StubServer {
             prompts: prompts.clone(),
             delay,
             status,
+            dedup,
         };
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();

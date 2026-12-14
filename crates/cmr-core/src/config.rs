@@ -33,6 +33,7 @@ pub struct Config {
     pub provider: ProviderSection,
     pub queue: QueueConfig,
     pub context: ContextConfig,
+    pub observer: ObserverConfig,
     pub search: SearchConfig,
     pub worker: WorkerConfig,
 }
@@ -207,6 +208,24 @@ fn preset(name: &str) -> Option<ProviderConfig> {
         "vllm" => oa("http://127.0.0.1:8000/v1", "default"),
         _ => return None,
     })
+}
+
+/// How a tool event is compressed into observations.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ObserverConfig {
+    /// Memories from earlier sessions of the project, most similar to the
+    /// tool event, shown to the model so it can point at one instead of
+    /// writing it again (like mem0's existing memories). 0 turns it off.
+    pub similar_memories: usize,
+}
+
+impl Default for ObserverConfig {
+    fn default() -> Self {
+        ObserverConfig {
+            similar_memories: 8,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -400,6 +419,12 @@ impl Config {
                 "context.reinforce_alpha must be a number of 0 or more, not {alpha}"
             )));
         }
+        if self.observer.similar_memories > 30 {
+            return Err(ConfigError::Invalid(format!(
+                "observer.similar_memories must be from 0 to 30, not {}",
+                self.observer.similar_memories
+            )));
+        }
         if self.queue.concurrency == 0 {
             return Err(ConfigError::Invalid(
                 "queue.concurrency must be at least 1".into(),
@@ -431,7 +456,7 @@ fn merge(base: &mut toml::Value, over: toml::Value) {
 }
 
 const SECTIONS: &[&str] = &[
-    "capture", "privacy", "provider", "queue", "context", "search", "worker",
+    "capture", "privacy", "provider", "queue", "context", "observer", "search", "worker",
 ];
 
 /// Applies `CMR_<SECTION>_<KEY>`. Returns false for variables that are not

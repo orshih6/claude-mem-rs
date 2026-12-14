@@ -20,7 +20,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use cmr_core::config::{Config, ProviderConfig};
 use cmr_core::jobs::{ObservationJob, SummaryJob};
-use cmr_core::parser::{parse_agent_xml, ParseResult, ParsedObservation, ParsedSummary};
+use cmr_core::parser::{
+    parse_agent_xml, parse_duplicate_refs, ParseResult, ParsedObservation, ParsedSummary,
+};
 use cmr_core::prompts::{observation_prompt, summary_prompt, Prompt};
 use cmr_core::Mode;
 
@@ -52,6 +54,9 @@ pub enum Observed {
     Observations(Vec<ParsedObservation>),
     /// The model (or the fallback) judged the event noise.
     Skipped(Option<String>),
+    /// The event only repeats existing memories: their numbers in the
+    /// job's `similar_memories`, from 1 (`<duplicate_of id="N" />`).
+    Duplicates(Vec<u32>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -98,8 +103,19 @@ impl<M: TextModel> Compressor for ModelCompressor<M> {
                 .model
                 .complete(&observation_prompt(&job, &self.mode))
                 .await?;
+            // Numbers that name a shown memory. New observations win over
+            // them: a reply with both stores the observations.
+            let refs: Vec<u32> = if job.similar_memories.is_empty() {
+                Vec::new()
+            } else {
+                parse_duplicate_refs(&reply)
+                    .into_iter()
+                    .filter(|n| (1..=job.similar_memories.len() as u32).contains(n))
+                    .collect()
+            };
             match parse_agent_xml(&reply, &types, &first) {
                 ParseResult::Observations(o) => return Ok(Observed::Observations(o)),
+                _ if !refs.is_empty() => return Ok(Observed::Duplicates(refs)),
                 ParseResult::Skip(r) => return Ok(Observed::Skipped(r)),
                 ParseResult::Summary(_) | ParseResult::Invalid => continue,
             }
