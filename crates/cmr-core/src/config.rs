@@ -308,6 +308,10 @@ pub struct SearchConfig {
     pub recency_days: u32,
     /// Vector hits below this cosine similarity are left out.
     pub min_similarity: f32,
+    /// How much a shared name (file, code name, proper name) between the
+    /// query and an observation lifts it, from 0 (off) to 1. At 0.5 a match
+    /// is worth half a first place in one ranked list (mem0's weight).
+    pub entity_boost: f32,
 }
 
 impl Default for SearchConfig {
@@ -317,6 +321,7 @@ impl Default for SearchConfig {
             model: "all-MiniLM-L6-v2".into(),
             recency_days: 90,
             min_similarity: 0.25,
+            entity_boost: 0.5,
         }
     }
 }
@@ -417,6 +422,12 @@ impl Config {
         if !alpha.is_finite() || alpha < 0.0 {
             return Err(ConfigError::Invalid(format!(
                 "context.reinforce_alpha must be a number of 0 or more, not {alpha}"
+            )));
+        }
+        if !(0.0..=1.0).contains(&self.search.entity_boost) {
+            return Err(ConfigError::Invalid(format!(
+                "search.entity_boost must be from 0 to 1, not {}",
+                self.search.entity_boost
             )));
         }
         if self.observer.similar_memories > 30 {

@@ -7,6 +7,7 @@ const TABLES: &[&str] = &[
     "sessions",
     "observations",
     "observation_files",
+    "observation_entities",
     "summaries",
     "user_prompts",
     "tool_events",
@@ -308,9 +309,47 @@ fn migration_5_adds_an_empty_expiry() {
            VALUES ('m', 'p', 'change', 'old row', 'h', 1);",
     )
     .unwrap();
-    assert_eq!(migrations::migrate(&mut conn).unwrap(), vec![5]);
+    assert_eq!(
+        migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..5]).unwrap(),
+        vec![5]
+    );
     let e: Option<String> = conn
         .query_row("SELECT expires_at FROM observations", [], |r| r.get(0))
         .unwrap();
     assert_eq!(e, None);
+}
+
+#[test]
+fn migration_6_leaves_old_rows_to_be_indexed() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..5]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, content_session_id, memory_session_id, platform_source, project, status, started_at_epoch)
+           VALUES (1, 'c', 'm', 'claude', 'p', 'active', 1);
+         INSERT INTO observations (memory_session_id, project, type, title, content_hash, created_at_epoch)
+           VALUES ('m', 'p', 'change', 'Set oauth_token_file', 'h', 1);",
+    )
+    .unwrap();
+    assert_eq!(migrations::migrate(&mut conn).unwrap(), vec![6]);
+    let (v, n): (Option<i64>, i64) = conn
+        .query_row(
+            "SELECT entities_version, (SELECT count(*) FROM observation_entities) FROM observations",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((v, n), (None, 0));
+    // Deleting an observation takes its names with it.
+    conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         INSERT INTO observation_entities (entity, observation_id) VALUES ('oauth_token_file', 1);
+         DELETE FROM observations;",
+    )
+    .unwrap();
+    let n: i64 = conn
+        .query_row("SELECT count(*) FROM observation_entities", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 0);
 }

@@ -48,6 +48,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "observation_expiry",
         sql: V5_OBSERVATION_EXPIRY,
     },
+    Migration {
+        version: 6,
+        name: "observation_entities",
+        sql: V6_OBSERVATION_ENTITIES,
+    },
 ];
 
 /// The newest schema version this build can read and write.
@@ -452,6 +457,21 @@ INSERT INTO user_prompts_fts (user_prompts_fts) VALUES ('rebuild');
 /// never expires.
 const V5_OBSERVATION_EXPIRY: &str = r#"
 ALTER TABLE observations ADD COLUMN expires_at TEXT;
+"#;
+
+/// The names each observation is about (file paths, code names, proper
+/// names), for search's entity boost (as mem0's entity store). Filled by
+/// `Db::index_observation_entities` when a row is stored, and for older
+/// rows by the worker. `entities_version` is the rule version a row was
+/// indexed with; NULL means not yet.
+const V6_OBSERVATION_ENTITIES: &str = r#"
+CREATE TABLE observation_entities (
+    entity          TEXT NOT NULL,
+    observation_id  INTEGER NOT NULL REFERENCES observations (id) ON DELETE CASCADE,
+    PRIMARY KEY (entity, observation_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_observation_entities_observation ON observation_entities (observation_id);
+ALTER TABLE observations ADD COLUMN entities_version INTEGER;
 "#;
 
 /// The FTS5 tokenizer of the search indexes (migration 4).

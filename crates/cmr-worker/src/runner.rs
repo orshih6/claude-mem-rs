@@ -409,6 +409,7 @@ async fn similar_memories(
     let options = cmr_search::SearchOptions {
         recency_days: state.config.search.recency_days,
         min_similarity: state.config.search.min_similarity,
+        entity_boost: state.config.search.entity_boost,
     };
     let found = with_db(state, move |s| {
         let embedder = st.query_embedder();

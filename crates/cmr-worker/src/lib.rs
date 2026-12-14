@@ -236,6 +236,11 @@ async fn serve(data: DataDir, config: Config, token: String) -> Result<(), Start
         "embedder".into(),
         embed::run_loop(state.clone()),
     ));
+    runners.push(watched(
+        &state,
+        "entities".into(),
+        index_entities(state.clone()),
+    ));
     let server = tokio::spawn(http::serve(state.clone(), listener));
     tokio::spawn(idle_monitor(state.clone()));
     tokio::spawn(signals(state.clone()));
@@ -273,6 +278,32 @@ fn watched(
             }
         }
     })
+}
+
+/// Indexes the names of observations stored before the entity index
+/// existed (or by older rules), in small batches so hooks and runners keep
+/// getting the database, then ends. New rows are indexed when stored.
+async fn index_entities(state: Arc<WorkerState>) {
+    const BATCH: usize = 200;
+    let shutdown = state.shutdown.subscribe();
+    let mut done = 0;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        match runner::with_db(&state, |s| s.db().index_missing_entities(BATCH)).await {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) => {
+                log(&format!("entities: indexing failed: {e}"));
+                break;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    if done > 0 {
+        log(&format!("entities: indexed {done} observation(s)"));
+    }
 }
 
 async fn futures_join(handles: Vec<tokio::task::JoinHandle<()>>) {

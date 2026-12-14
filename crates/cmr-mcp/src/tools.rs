@@ -123,6 +123,7 @@ impl ToolContext {
         SearchOptions {
             recency_days: self.config.search.recency_days,
             min_similarity: self.config.search.min_similarity,
+            entity_boost: self.config.search.entity_boost,
         }
     }
 

@@ -882,6 +882,9 @@ fn import_observation(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut Impo
     let read: Vec<String> = serde_json::from_str(&files_read).unwrap_or_default();
     let modified: Vec<String> = serde_json::from_str(&files_modified).unwrap_or_default();
     db.index_observation_files(id, &read, &modified)?;
+    if let Some(o) = db.observation(id)? {
+        db.index_observation_entities(&o)?;
+    }
     Ok(Outcome::Imported)
 }
 

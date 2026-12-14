@@ -156,6 +156,9 @@ impl Db<'_> {
             let inserted = count == 1;
             if inserted {
                 self.index_observation_files(id, &new.files_read, &new.files_modified)?;
+                if let Some(o) = self.observation(id)? {
+                    self.index_observation_entities(&o)?;
+                }
             } else {
                 // An exact duplicate re-confirms the stored row (claude-mem's
                 // storeObservations does the same on every duplicate path).

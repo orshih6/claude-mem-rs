@@ -7,8 +7,13 @@
 //!   unless a date filter is given) are merged by reciprocal rank fusion,
 //!   k = 60, ties to the newer record. Date orders take the union and sort
 //!   it by date. Same as claude-mem's Chroma path, with a local model.
+//! - Entity boost (mem0's, relevance order, observations): a candidate that
+//!   shares a name with the query (a file, a code name, a proper name) gets
+//!   up to `entity_boost` of a first place in one list added to its score.
+//!   A name many memories share lifts each of them less. It reorders the
+//!   candidates and never adds one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cmr_storage::{now_ms, Db, DocKind, Observation, Summary, UserPrompt};
 
@@ -20,6 +25,8 @@ use crate::keyword::{self, Hit, KeywordMode};
 pub const RRF_K: f64 = 60.0;
 /// Keyword candidates fed to fusion, as claude-mem (top 100).
 pub const FUSION_CANDIDATES: usize = 100;
+/// Most names taken from one query (mem0: 8).
+pub const QUERY_ENTITIES: usize = 8;
 
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
@@ -51,6 +58,8 @@ pub struct SearchOptions {
     pub recency_days: u32,
     /// Vector hits below this cosine similarity are left out.
     pub min_similarity: f32,
+    /// Entity boost weight, 0 (off) to 1.
+    pub entity_boost: f32,
 }
 
 impl Default for SearchOptions {
@@ -58,6 +67,7 @@ impl Default for SearchOptions {
         SearchOptions {
             recency_days: 90,
             min_similarity: 0.25,
+            entity_boost: 0.5,
         }
     }
 }
@@ -103,10 +113,22 @@ pub struct Searcher<'a> {
 /// Reciprocal rank fusion of ranked lists. Ties go to the record with the
 /// higher vector similarity (`sims`, when known), then to the newer one.
 pub fn rrf(lists: &[&[Hit]], sims: &HashMap<i64, f32>) -> Vec<Hit> {
+    rrf_boosted(lists, sims, &HashMap::new())
+}
+
+/// [`rrf`] with an extra score per record (the entity boost). Records that
+/// are in no list are not added.
+pub fn rrf_boosted(
+    lists: &[&[Hit]],
+    sims: &HashMap<i64, f32>,
+    boosts: &HashMap<i64, f64>,
+) -> Vec<Hit> {
     let mut score: HashMap<i64, (f64, i64)> = HashMap::new();
     for list in lists {
         for (rank, h) in list.iter().enumerate() {
-            let e = score.entry(h.id).or_insert((0.0, h.epoch));
+            let e = score
+                .entry(h.id)
+                .or_insert((boosts.get(&h.id).copied().unwrap_or(0.0), h.epoch));
             e.0 += 1.0 / (RRF_K + rank as f64 + 1.0);
         }
     }
@@ -185,6 +207,64 @@ impl<'a> Searcher<'a> {
         Ok(hits)
     }
 
+    /// Entity boosts for these candidates, in RRF units: up to
+    /// `entity_boost / (RRF_K + 1)` each, the best name a record shares
+    /// with the query. A name linked to `n` memories in scope weighs
+    /// `1 / (1 + 0.001 (n - 1)^2)`, as mem0, so a name every memory has
+    /// lifts none of them much.
+    pub fn entity_boosts(
+        &self,
+        query: &str,
+        filters: &Filters,
+        candidates: &HashSet<i64>,
+    ) -> Result<HashMap<i64, f64>, String> {
+        let w = self.options.entity_boost as f64;
+        let mut out = HashMap::new();
+        if w <= 0.0 || candidates.is_empty() {
+            return Ok(out);
+        }
+        let mut names = cmr_storage::entities::extract(query, true);
+        names.truncate(QUERY_ENTITIES);
+        if names.is_empty() {
+            return Ok(out);
+        }
+        let links = self
+            .db
+            .entity_links(&names, &filters.scope)
+            .map_err(|e| e.to_string())?;
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for (n, _) in &links {
+            *count.entry(n.as_str()).or_default() += 1;
+        }
+        for (n, id) in &links {
+            if !candidates.contains(id) {
+                continue;
+            }
+            let shared = count.get(n.as_str()).copied().unwrap_or(1) as f64;
+            let weight = 1.0 / (1.0 + 0.001 * (shared - 1.0).powi(2));
+            let b = w * weight / (RRF_K + 1.0);
+            let e = out.entry(*id).or_insert(0.0);
+            if b > *e {
+                *e = b;
+            }
+        }
+        Ok(out)
+    }
+
+    fn boosts_for(
+        &self,
+        kind: DocKind,
+        req: &SearchRequest,
+        query: &str,
+        lists: &[&[Hit]],
+    ) -> Result<HashMap<i64, f64>, String> {
+        if kind != DocKind::Observation || req.order != OrderBy::Relevance {
+            return Ok(HashMap::new());
+        }
+        let ids: HashSet<i64> = lists.iter().flat_map(|l| l.iter().map(|h| h.id)).collect();
+        self.entity_boosts(query, &req.filters, &ids)
+    }
+
     /// Ranked hits for one kind.
     fn kind_hits(
         &self,
@@ -198,8 +278,25 @@ impl<'a> Searcher<'a> {
             return Ok((hits, Strategy::FilterOnly, None));
         };
         let Some(qv) = query_vec else {
+            // With the boost on, rank a wider pool so it can lift a record
+            // from below the page.
+            let boosting = kind == DocKind::Observation
+                && req.order == OrderBy::Relevance
+                && self.options.entity_boost > 0.0;
+            let n = if boosting {
+                want.max(FUSION_CANDIDATES)
+            } else {
+                want
+            };
             let (hits, mode) =
-                keyword::search(&self.db, kind, query, &req.filters, req.order, want, false)?;
+                keyword::search(&self.db, kind, query, &req.filters, req.order, n, false)?;
+            let boosts = self.boosts_for(kind, req, query, &[&hits])?;
+            let mut hits = if boosts.is_empty() {
+                hits
+            } else {
+                rrf_boosted(&[&hits], &HashMap::new(), &boosts)
+            };
+            hits.truncate(want);
             return Ok((hits, Strategy::Keyword, Some(mode)));
         };
         let n = want.max(FUSION_CANDIDATES);
@@ -214,7 +311,8 @@ impl<'a> Searcher<'a> {
         )?;
         let sims = self.similarities(kind, qv, &req.filters)?;
         let vec = self.vector_hits(kind, &sims, &req.filters, n)?;
-        let mut merged = rrf(&[&kw, &vec], &sims);
+        let boosts = self.boosts_for(kind, req, query, &[&kw, &vec])?;
+        let mut merged = rrf_boosted(&[&kw, &vec], &sims, &boosts);
         match req.order {
             OrderBy::Relevance => {}
             OrderBy::DateDesc => merged.sort_by(|a, b| b.epoch.cmp(&a.epoch).then(b.id.cmp(&a.id))),

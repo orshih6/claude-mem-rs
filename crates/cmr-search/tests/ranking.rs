@@ -440,3 +440,89 @@ fn backfill_covers_every_kind_and_deleted_rows_lose_their_vectors() {
         .unwrap();
     assert_eq!(n, 0);
 }
+
+#[test]
+fn entity_boost_lifts_the_memory_that_names_the_same_file() {
+    let s = seed("shop");
+    // Ranks first on words alone: "ranking" three times, "engine rs" as
+    // plain words, but it never names the file.
+    let a = obs(
+        &s,
+        "shop",
+        "Ranking ranking ranking",
+        "Ranking notes: the engine rs numbers, ranking again.",
+        "discovery",
+        1,
+    );
+    let b = obs_full(
+        &s,
+        "shop",
+        "Changed the ranking",
+        "Edited engine.rs to sort hits.",
+        "change",
+        1,
+        &[],
+        &["crates/cmr-search/src/engine.rs"],
+    );
+    let mut searcher = Searcher::new(s.store.db(), None);
+    searcher.options.entity_boost = 0.0;
+    let r = searcher.search(&req("ranking engine.rs", "shop")).unwrap();
+    assert_eq!(ids(&r), vec![a, b], "words alone");
+    searcher.options.entity_boost = 0.5;
+    let r = searcher.search(&req("ranking engine.rs", "shop")).unwrap();
+    assert_eq!(ids(&r), vec![b, a], "with the boost");
+    // Hybrid search reorders the same way.
+    let fake = FakeEmbedder::default();
+    backfill_all(&s.store.db(), &fake, 16).unwrap();
+    let mut hybrid = Searcher::new(s.store.db(), Some(&fake));
+    hybrid.options.min_similarity = 0.0;
+    let r = hybrid.search(&req("ranking engine.rs", "shop")).unwrap();
+    assert_eq!(r.strategy, Some(Strategy::Hybrid));
+    assert_eq!(ids(&r)[0], b);
+    // A date order is left alone.
+    let mut by_date = req("ranking engine.rs", "shop");
+    by_date.order = OrderBy::DateAsc;
+    assert_eq!(ids(&searcher.search(&by_date).unwrap()), vec![a, b]);
+}
+
+#[test]
+fn a_name_many_memories_share_lifts_each_less() {
+    let s = seed("shop");
+    let rare = obs(
+        &s,
+        "shop",
+        "Fixed oauth_token_file",
+        "Read it.",
+        "bugfix",
+        1,
+    );
+    let mut common = Vec::new();
+    for i in 0..60 {
+        common.push(obs(
+            &s,
+            "shop",
+            &format!("Note {i}"),
+            &format!("Ran it under Docker, step {i}."),
+            "change",
+            1,
+        ));
+    }
+    let searcher = Searcher::new(s.store.db(), None);
+    let all: std::collections::HashSet<i64> = common.iter().copied().chain([rare]).collect();
+    let f = Filters::new(ProjectScope::one("shop"));
+    let b = searcher
+        .entity_boosts("oauth_token_file", &f, &all)
+        .unwrap();
+    let full = 0.5 / 61.0;
+    assert!((b[&rare] - full).abs() < 1e-12);
+    let b = searcher.entity_boosts("Docker", &f, &all).unwrap();
+    // 60 memories: weight 1 / (1 + 0.001 * 59^2), about 0.22.
+    let w = b[&common[0]] / full;
+    assert!((w - 1.0 / (1.0 + 0.001 * 59.0 * 59.0)).abs() < 1e-9, "{w}");
+    // Another project's memories are not counted or lifted.
+    let other = Filters::new(ProjectScope::one("elsewhere"));
+    assert!(searcher
+        .entity_boosts("oauth_token_file", &other, &all)
+        .unwrap()
+        .is_empty());
+}
