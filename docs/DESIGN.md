@@ -236,7 +236,7 @@ tables. Decisions:
 | `observation_files` | Path index | **Keep** with a `kind` (read or modified). |
 | `tool_uses`, `committed_observation_tool_uses` | Raw tool events and "already observed" marks | **Keep** `tool_events` (optional, off by default). The commit marks are replaced by the queue's dedup index. |
 | `pending_messages` | Legacy queue | **Change**: new `pending_work` table (3.4). |
-| `observations_fts`, `session_summaries_fts` | FTS5, unicode61, external content with triggers | **Keep**, same columns and tokenizer. **Add** `user_prompts_fts` (claude-mem searches prompts with LIKE). |
+| `observations_fts`, `session_summaries_fts` | FTS5, unicode61, external content with triggers | **Keep** the same columns. **Change** the tokenizer to `porter unicode61` (migration 4, improvement 19). **Add** `user_prompts_fts` (claude-mem searches prompts with LIKE). |
 | `deleted_content_sessions`, `deleted_memory_sessions` + triggers | Stop a deleted session from coming back through sync | **Drop** (no sync). Kept as legacy rows on import. |
 | `sync_*` (10 tables) | Cloud sync | **Drop** (3.16). |
 | `media_*` (7 tables), `observation_media_links` | Image capture and cloud upload | **Drop** (3.15). |
@@ -1414,6 +1414,7 @@ Each one is a stated change in behaviour.
 | 16 | Deletes really delete | Rows, FTS entries, vectors and `kv` marks go together; `secure_delete`, and after a project or full delete `VACUUM` and a WAL checkpoint, so the text is gone from disk (4.9). |
 | 17 | Filters that apply | A concept or type filter no longer returns unfiltered summaries and prompts (4.9). |
 | 18 | Reinforcement that happens | claude-mem re-confirms an observation only on a duplicate write, and its cross-session duplicate check is off by default, so with defaults its ACT-R ranking has almost nothing to rank by. cmr also counts a `get_observations` fetch (4.11). |
+| 19 | Keyword search matches word forms | FTS5's `porter` stemmer on top of `unicode61` (migration 4): "migrations" finds "migration", "failed" finds "failing". claude-mem's plain `unicode61` needs the exact form. Only English (ASCII) words are stemmed; Cyrillic and other scripts match as before. The any-word fallback looks up how common a word is by its stem. mem0 stems for its BM25 leg too. |
 
 ## 6. Test plan
 

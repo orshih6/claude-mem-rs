@@ -58,6 +58,7 @@ behind every decision, is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Improved** | Secrets are redacted by default, in the hook, before anything is stored or sent to a model (claude-mem: off by default, in the worker) | A token in a tool output never reaches the database |
 | **Improved** | Every API route except health needs a token; the viewer uses an HttpOnly cookie; Origin and Host are checked | claude-mem's API trusts any local process or web page |
 | **Improved** | Per-project isolation is an API rule: every read takes a project scope, and an empty scope sees nothing | No accidental cross-project leaks |
+| **Improved** | Keyword search stems English words (FTS5 `porter`): "migrations" finds "migration" | Fewer misses on a different word form; other scripts match as before |
 | **Improved** | Deletes remove rows, index entries and vectors, then compact the file | Deleted text is gone from disk |
 | **Improved** | No orphan or zombie processes: one lock per data directory, no long-lived children, idle exit on by default | claude-mem needs an orphan sweep and port reclaim |
 | **Improved** | Prompts are full-text searchable; concept and type filters really filter | claude-mem searched prompts with LIKE and ignored some filters for summaries |
@@ -190,7 +191,7 @@ the queue and any pause.
 ## Search
 
 Keyword search (SQLite FTS5) works out of the box, with nothing
-downloaded:
+downloaded. English words match in any form ("failing" finds "failed"):
 
 ```sh
 cmr search login timeout             # the index, as the MCP search tool shows it

@@ -237,13 +237,20 @@ fn doc_frequency(db: &Db<'_>, kind: DocKind, word: &str) -> Option<(i64, i64)> {
         "CREATE VIRTUAL TABLE IF NOT EXISTS temp.{vocab} USING fts5vocab(main, {table}, row);"
     ))
     .ok()?;
-    let rows: i64 = conn
-        .query_row(
-            &format!("SELECT coalesce((SELECT doc FROM temp.{vocab} WHERE term = ?1), 0)"),
-            [word],
-            |r| r.get(0),
-        )
-        .ok()?;
+    // The index holds stemmed terms; a word made of several terms is as
+    // rare as its rarest one.
+    let mut rows: Option<i64> = None;
+    for term in index_terms(conn, word)? {
+        let n: i64 = conn
+            .query_row(
+                &format!("SELECT coalesce((SELECT doc FROM temp.{vocab} WHERE term = ?1), 0)"),
+                [&term],
+                |r| r.get(0),
+            )
+            .ok()?;
+        rows = Some(rows.map_or(n, |r: i64| r.min(n)));
+    }
+    let rows = rows.unwrap_or(0);
     let content = match kind {
         DocKind::Observation => "observations",
         DocKind::Summary => "summaries",
@@ -253,6 +260,27 @@ fn doc_frequency(db: &Db<'_>, kind: DocKind, word: &str) -> Option<(i64, i64)> {
         .query_row(&format!("SELECT COUNT(*) FROM {content}"), [], |r| r.get(0))
         .ok()?;
     Some((rows, total))
+}
+
+/// The terms the search indexes store for `word`: it is run through the
+/// same tokenizer (a scratch FTS5 table in `temp`) and read back.
+fn index_terms(conn: &rusqlite::Connection, word: &str) -> Option<Vec<String>> {
+    conn.execute_batch(&format!(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.cmr_terms USING fts5(w, tokenize = '{}');
+         CREATE VIRTUAL TABLE IF NOT EXISTS temp.cmr_terms_vocab USING fts5vocab(temp, cmr_terms, row);
+         DELETE FROM temp.cmr_terms;",
+        cmr_storage::migrations::FTS_TOKENIZER
+    ))
+    .ok()?;
+    conn.execute("INSERT INTO temp.cmr_terms (w) VALUES (?1)", [word])
+        .ok()?;
+    let mut stmt = conn.prepare("SELECT term FROM temp.cmr_terms_vocab").ok()?;
+    let terms = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .ok()?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .ok()?;
+    Some(terms)
 }
 
 /// The words an any-word query keeps: rarest first, common ones dropped.
@@ -265,7 +293,7 @@ fn any_terms(db: &Db<'_>, kind: DocKind, query: &str) -> Vec<String> {
     let mut scored: Vec<(String, Option<(i64, i64)>)> = distinct
         .into_iter()
         .map(|w| {
-            let df = doc_frequency(db, kind, &fold(&w));
+            let df = doc_frequency(db, kind, &w);
             (w, df)
         })
         .collect();
@@ -300,16 +328,6 @@ fn any_terms(db: &Db<'_>, kind: DocKind, query: &str) -> Vec<String> {
         .filter(|(_, df)| df.is_some_and(|d| d.0 > 0))
         .take(3)
         .map(|(w, _)| w)
-        .collect()
-}
-
-/// Lower-case and without diacritics, as `unicode61` indexes words.
-fn fold(w: &str) -> String {
-    use unicode_normalization::char::is_combining_mark;
-    use unicode_normalization::UnicodeNormalization;
-    w.to_lowercase()
-        .nfd()
-        .filter(|c| !is_combining_mark(*c))
         .collect()
 }
 

@@ -235,7 +235,10 @@ fn migration_3_adds_reinforcement_columns() {
            VALUES ('m', 'p', 'change', 'old row', 'h', 1);",
     )
     .unwrap();
-    assert_eq!(migrations::migrate(&mut conn).unwrap(), vec![3]);
+    assert_eq!(
+        migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..3]).unwrap(),
+        vec![3]
+    );
     let (dates, last): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT reinforcement_dates, last_reinforced FROM observations",
@@ -244,4 +247,49 @@ fn migration_3_adds_reinforcement_columns() {
         )
         .unwrap();
     assert_eq!((dates, last), (None, None));
+}
+
+#[test]
+fn migration_4_rebuilds_the_search_indexes_with_stemming() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    migrations::migrate_with(&mut conn, &migrations::MIGRATIONS[..3]).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, content_session_id, memory_session_id, platform_source, project, status, started_at_epoch)
+           VALUES (1, 'c', 'm', 'claude', 'p', 'active', 1);
+         INSERT INTO observations (memory_session_id, project, type, title, content_hash, created_at_epoch)
+           VALUES ('m', 'p', 'change', 'Ran the migrations', 'h', 1);
+         INSERT INTO summaries (memory_session_id, project, request, created_at_epoch)
+           VALUES ('m', 'p', 'Fixing failed builds', 1);
+         INSERT INTO user_prompts (session_id, content_session_id, prompt_number, prompt_text, created_at_epoch)
+           VALUES (1, 'c', 1, 'why are the tests failing', 1);",
+    )
+    .unwrap();
+    let hits = |conn: &Connection, table: &str, q: &str| -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE {table} MATCH ?1"),
+            [q],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(hits(&conn, "observations_fts", "migration"), 0);
+    assert_eq!(migrations::migrate(&mut conn).unwrap()[0], 4);
+    // Rows written before the migration are found by other word forms.
+    assert_eq!(hits(&conn, "observations_fts", "migration"), 1);
+    assert_eq!(hits(&conn, "summaries_fts", "fix build"), 1);
+    assert_eq!(hits(&conn, "user_prompts_fts", "test failed"), 1);
+    // The triggers still feed the new indexes.
+    conn.execute_batch(
+        "INSERT INTO observations (memory_session_id, project, type, title, content_hash, created_at_epoch)
+           VALUES ('m', 'p', 'change', 'Deploying the worker', 'h2', 2);",
+    )
+    .unwrap();
+    assert_eq!(hits(&conn, "observations_fts", "deployed"), 1);
+    for t in ["observations_fts", "summaries_fts", "user_prompts_fts"] {
+        conn.execute(
+            &format!("INSERT INTO {t} ({t}) VALUES ('integrity-check')"),
+            [],
+        )
+        .unwrap();
+    }
 }

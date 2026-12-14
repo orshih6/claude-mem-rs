@@ -38,6 +38,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "observation_reinforcement",
         sql: V3_OBSERVATION_REINFORCEMENT,
     },
+    Migration {
+        version: 4,
+        name: "fts_porter_stemming",
+        sql: V4_FTS_PORTER_STEMMING,
+    },
 ];
 
 /// The newest schema version this build can read and write.
@@ -407,3 +412,35 @@ const V3_OBSERVATION_REINFORCEMENT: &str = r#"
 ALTER TABLE observations ADD COLUMN reinforcement_dates TEXT;
 ALTER TABLE observations ADD COLUMN last_reinforced TEXT;
 "#;
+
+/// Keyword search matches word forms: "migrations" finds "migration",
+/// "failing" finds "failed". FTS5's `porter` stemmer wraps `unicode61`, so
+/// words are split as before and only English (ASCII) words are stemmed;
+/// Cyrillic and other scripts are indexed as they were. A tokenizer cannot
+/// be changed in place, so each index is made again and rebuilt from its
+/// table. The triggers live on the tables and keep working.
+const V4_FTS_PORTER_STEMMING: &str = r#"
+DROP TABLE observations_fts;
+CREATE VIRTUAL TABLE observations_fts USING fts5 (
+    title, subtitle, narrative, text, facts, concepts,
+    content = 'observations', content_rowid = 'id', tokenize = 'porter unicode61'
+);
+INSERT INTO observations_fts (observations_fts) VALUES ('rebuild');
+
+DROP TABLE summaries_fts;
+CREATE VIRTUAL TABLE summaries_fts USING fts5 (
+    request, investigated, learned, completed, next_steps, notes,
+    content = 'summaries', content_rowid = 'id', tokenize = 'porter unicode61'
+);
+INSERT INTO summaries_fts (summaries_fts) VALUES ('rebuild');
+
+DROP TABLE user_prompts_fts;
+CREATE VIRTUAL TABLE user_prompts_fts USING fts5 (
+    prompt_text,
+    content = 'user_prompts', content_rowid = 'id', tokenize = 'porter unicode61'
+);
+INSERT INTO user_prompts_fts (user_prompts_fts) VALUES ('rebuild');
+"#;
+
+/// The FTS5 tokenizer of the search indexes (migration 4).
+pub const FTS_TOKENIZER: &str = "porter unicode61";

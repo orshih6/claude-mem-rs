@@ -124,6 +124,59 @@ fn any_word_fallback_for_questions() {
 }
 
 #[test]
+fn keyword_search_matches_word_forms() {
+    let s = seed("shop");
+    let a = obs(
+        &s,
+        "shop",
+        "Added the reinforcement migration",
+        "The tests were failing on the old schema",
+        "change",
+        1,
+    );
+    let b = obs(&s, "shop", "Монгол хэлний тест", "Кирилл үсэг", "change", 1);
+    let searcher = Searcher::new(s.store.db(), None);
+    // Porter stemming (migration 4): other forms of English words match.
+    for q in ["migrations", "failed test", "reinforcing"] {
+        let r = searcher.search(&req(q, "shop")).unwrap();
+        assert_eq!(ids(&r), vec![a], "{q}");
+    }
+    // Cyrillic words are indexed whole, as before.
+    let r = searcher.search(&req("Монгол", "shop")).unwrap();
+    assert_eq!(ids(&r), vec![b]);
+}
+
+#[test]
+fn any_word_drops_common_words_by_their_stem() {
+    let s = seed("shop");
+    for n in 0..10 {
+        obs(
+            &s,
+            "shop",
+            &format!("Ran migrations {n}"),
+            "schema",
+            "change",
+            1,
+        );
+    }
+    let a = obs(
+        &s,
+        "shop",
+        "Raised the login timeout",
+        "thirty seconds",
+        "change",
+        1,
+    );
+    let searcher = Searcher::new(s.store.db(), None);
+    // "migration" is in most rows (as the stem of "migrations"), so the
+    // any-word fallback drops it and only the login record is left.
+    let r = searcher
+        .search(&req("migration login timeout unicorn", "shop"))
+        .unwrap();
+    assert_eq!(ids(&r), vec![a]);
+}
+
+#[test]
 fn cjk_queries_match_substrings() {
     let s = seed("shop");
     let a = obs(&s, "shop", "修改了项目配置", "更新", "change", 1);
