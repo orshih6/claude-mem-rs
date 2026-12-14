@@ -60,6 +60,7 @@ pub struct WorkerState {
     /// The embedder for query vectors (remote MCP calls, viewer search),
     /// loaded on first use.
     pub query_embedder: std::sync::OnceLock<Option<Arc<dyn cmr_search::Embedder>>>,
+    pub query_reranker: std::sync::OnceLock<Option<Arc<dyn cmr_search::rerank::Reranker>>>,
 }
 
 impl WorkerState {
@@ -87,6 +88,18 @@ impl WorkerState {
         self.query_embedder
             .get_or_init(|| {
                 cmr_search::models::load_embedder(&self.data, &self.config.search).embedder
+            })
+            .clone()
+    }
+
+    /// The reranker, if its model was fetched. Loads it the first time;
+    /// call it off the async threads.
+    pub fn query_reranker(&self) -> Option<Arc<dyn cmr_search::rerank::Reranker>> {
+        self.query_reranker
+            .get_or_init(|| {
+                let choice = cmr_search::models::load_reranker(&self.data, &self.config.search);
+                log(&choice.note);
+                choice.reranker
             })
             .clone()
     }
@@ -211,6 +224,7 @@ async fn serve(data: DataDir, config: Config, token: String) -> Result<(), Start
         embed_backlog: AtomicI64::new(-1),
         embed_note: Mutex::new(String::new()),
         query_embedder: std::sync::OnceLock::new(),
+        query_reranker: std::sync::OnceLock::new(),
     });
     WorkerInfo {
         pid: std::process::id(),

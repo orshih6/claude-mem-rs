@@ -526,3 +526,82 @@ fn a_name_many_memories_share_lifts_each_less() {
         .unwrap()
         .is_empty());
 }
+
+/// Scores by a word in the text: gamma 3, beta 2, anything else 1.
+struct ByWord;
+
+impl cmr_search::rerank::Reranker for ByWord {
+    fn model_id(&self) -> &str {
+        "by-word"
+    }
+    fn score(&self, _query: &str, passages: &[&str]) -> Result<Vec<f32>, String> {
+        Ok(passages
+            .iter()
+            .map(|p| {
+                if p.contains("gamma") {
+                    3.0
+                } else if p.contains("beta") {
+                    2.0
+                } else {
+                    1.0
+                }
+            })
+            .collect())
+    }
+}
+
+struct Broken;
+
+impl cmr_search::rerank::Reranker for Broken {
+    fn model_id(&self) -> &str {
+        "broken"
+    }
+    fn score(&self, _query: &str, _passages: &[&str]) -> Result<Vec<f32>, String> {
+        Err("model failed".into())
+    }
+}
+
+#[test]
+fn the_reranker_reorders_the_best_candidates() {
+    let s = seed("shop");
+    let a = obs(&s, "shop", "Cache cache cache", "alpha", "change", 1);
+    let b = obs(&s, "shop", "Cache cache", "beta", "change", 1);
+    let c = obs(&s, "shop", "Cache", "gamma", "change", 1);
+    let mut searcher = Searcher::new(s.store.db(), None);
+    let r = searcher.search(&req("cache", "shop")).unwrap();
+    assert_eq!(ids(&r), vec![a, b, c], "keyword order");
+    assert!(!r.reranked);
+
+    // Fused with the reranker's order (c, b, a): a and c tie, the higher
+    // reranker score (c) wins, then a, then b.
+    let by_word = ByWord;
+    searcher.reranker = Some(&by_word);
+    let r = searcher.search(&req("cache", "shop")).unwrap();
+    assert_eq!(ids(&r), vec![c, a, b]);
+    assert!(r.reranked);
+
+    // A one-result page is still chosen from the reranked pool.
+    let mut one = req("cache", "shop");
+    one.limit = 1;
+    assert_eq!(ids(&searcher.search(&one).unwrap()), vec![c]);
+
+    // Only the best `rerank_candidates` move; the rest keep their places.
+    searcher.options.rerank_candidates = 2;
+    let r = searcher.search(&req("cache", "shop")).unwrap();
+    assert_eq!(ids(&r), vec![b, a, c]);
+    searcher.options.rerank_candidates = 20;
+
+    // Date order is left alone.
+    let mut by_date = req("cache", "shop");
+    by_date.order = OrderBy::DateDesc;
+    let r = searcher.search(&by_date).unwrap();
+    assert!(!r.reranked);
+
+    // A failing reranker keeps the order instead of failing the search.
+    let broken = Broken;
+    searcher.reranker = Some(&broken);
+    assert_eq!(
+        ids(&searcher.search(&req("cache", "shop")).unwrap()),
+        vec![a, b, c]
+    );
+}

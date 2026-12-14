@@ -312,6 +312,12 @@ pub struct SearchConfig {
     /// query and an observation lifts it, from 0 (off) to 1. At 0.5 a match
     /// is worth half a first place in one ranked list (mem0's weight).
     pub entity_boost: f32,
+    /// "auto" (the reranker model when fetched), "onnx", "fake" (tests),
+    /// "off".
+    pub reranker: String,
+    pub rerank_model: String,
+    /// How many of the best candidates the reranker reads, 0 (off) to 100.
+    pub rerank_candidates: usize,
 }
 
 impl Default for SearchConfig {
@@ -322,6 +328,9 @@ impl Default for SearchConfig {
             recency_days: 90,
             min_similarity: 0.25,
             entity_boost: 0.5,
+            reranker: "auto".into(),
+            rerank_model: "ms-marco-MiniLM-L6-v2".into(),
+            rerank_candidates: 20,
         }
     }
 }
@@ -428,6 +437,12 @@ impl Config {
             return Err(ConfigError::Invalid(format!(
                 "search.entity_boost must be from 0 to 1, not {}",
                 self.search.entity_boost
+            )));
+        }
+        if self.search.rerank_candidates > 100 {
+            return Err(ConfigError::Invalid(format!(
+                "search.rerank_candidates must be from 0 to 100, not {}",
+                self.search.rerank_candidates
             )));
         }
         if self.observer.similar_memories > 30 {
@@ -568,6 +583,23 @@ model = "m"
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "[provider]\nchain = [\"nope\"]\n").unwrap();
         assert!(Config::load_from(&path, &[]).is_err());
+    }
+
+    #[test]
+    fn reranker_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let c = Config::load_from(&path, &[]).unwrap().0;
+        assert_eq!(c.search.reranker, "auto");
+        assert_eq!(c.search.rerank_candidates, 20);
+        std::fs::write(&path, "[search]\nrerank_candidates = 101\n").unwrap();
+        assert!(Config::load_from(&path, &[]).is_err());
+        std::fs::write(
+            &path,
+            "[search]\nreranker = \"off\"\nrerank_candidates = 0\n",
+        )
+        .unwrap();
+        assert!(Config::load_from(&path, &[]).is_ok());
     }
 
     #[test]

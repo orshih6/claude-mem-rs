@@ -13,6 +13,7 @@ use cmr_core::paths::DataDir;
 use sha2::{Digest, Sha256};
 
 use crate::embed::{Embedder, FakeEmbedder};
+use crate::rerank::{FakeReranker, Reranker};
 
 /// One file of a model.
 #[derive(Debug, Clone, Copy)]
@@ -25,10 +26,29 @@ pub struct ModelFile {
     pub size: u64,
 }
 
+/// What a model is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelKind {
+    /// Turns a text into a vector (`search.model`).
+    Embedder,
+    /// Scores a query and a candidate together (`search.rerank_model`).
+    Reranker,
+}
+
+impl ModelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelKind::Embedder => "embedder",
+            ModelKind::Reranker => "reranker",
+        }
+    }
+}
+
 /// A model cmr knows how to fetch and run.
 #[derive(Debug, Clone, Copy)]
 pub struct ModelSpec {
     pub name: &'static str,
+    pub kind: ModelKind,
     pub repo: &'static str,
     /// Git revision of the source repository the hashes were taken from.
     pub revision: &'static str,
@@ -52,6 +72,7 @@ impl ModelSpec {
 /// Hashes are those of revision 1110a243 on Hugging Face.
 pub const MINILM_L6_V2: ModelSpec = ModelSpec {
     name: "all-MiniLM-L6-v2",
+    kind: ModelKind::Embedder,
     repo: "sentence-transformers/all-MiniLM-L6-v2",
     revision: "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
     licence: "Apache-2.0",
@@ -73,11 +94,43 @@ pub const MINILM_L6_V2: ModelSpec = ModelSpec {
     ],
 };
 
+/// ms-marco-MiniLM-L6-v2, a cross-encoder reranker trained on MS MARCO.
+/// Apache-2.0. Same vocabulary as all-MiniLM-L6-v2. Hashes are those of
+/// revision 233902d2 on Hugging Face.
+pub const RERANK_MINILM_L6_V2: ModelSpec = ModelSpec {
+    name: "ms-marco-MiniLM-L6-v2",
+    kind: ModelKind::Reranker,
+    repo: "cross-encoder/ms-marco-MiniLM-L6-v2",
+    revision: "233902d25c440f23af6f7d6e94d2946bac0bee0a",
+    licence: "Apache-2.0",
+    dim: 1,
+    max_len: 256,
+    files: &[
+        ModelFile {
+            name: "model.onnx",
+            source_path: "onnx/model.onnx",
+            sha256: "5d3e70fd0c9ff14b9b5169a51e957b7a9c74897afd0a35ce4bd318150c1d4d4a",
+            size: 91_011_230,
+        },
+        ModelFile {
+            name: "vocab.txt",
+            source_path: "vocab.txt",
+            sha256: "07eced375cec144d27c900241f3e339478dec958f92fddbc551f295c992038a3",
+            size: 231_508,
+        },
+    ],
+};
+
 /// Models `cmr models fetch` accepts.
-pub const MODELS: &[ModelSpec] = &[MINILM_L6_V2];
+pub const MODELS: &[ModelSpec] = &[MINILM_L6_V2, RERANK_MINILM_L6_V2];
 
 pub fn spec(name: &str) -> Option<&'static ModelSpec> {
     MODELS.iter().find(|m| m.name.eq_ignore_ascii_case(name))
+}
+
+/// A known model of one kind.
+pub fn spec_of(name: &str, kind: ModelKind) -> Option<&'static ModelSpec> {
+    spec(name).filter(|m| m.kind == kind)
 }
 
 pub fn model_dir(data: &DataDir, spec: &ModelSpec) -> PathBuf {
@@ -231,9 +284,9 @@ pub fn load_embedder(data: &DataDir, cfg: &SearchConfig) -> EmbedderChoice {
             note: "fake test embedder (search.embedder = \"fake\"); not for real use".into(),
         },
         "auto" | "onnx" | "" => {
-            let Some(spec) = spec(&cfg.model) else {
+            let Some(spec) = spec_of(&cfg.model, ModelKind::Embedder) else {
                 return none(format!(
-                    "unknown model {:?}; keyword search only",
+                    "unknown embedding model {:?}; keyword search only",
                     cfg.model
                 ));
             };
@@ -281,11 +334,95 @@ fn load_onnx(_data: &DataDir, spec: &ModelSpec) -> EmbedderChoice {
 
 /// The model id vectors are stored under for the configured embedder,
 /// without loading it. `None` when vectors are off.
+/// The reranker selected by config, or none with the reason.
+pub struct RerankerChoice {
+    pub reranker: Option<Arc<dyn Reranker>>,
+    pub note: String,
+}
+
+/// Picks the reranker from `search.reranker`. With "auto" (the default)
+/// it is used only when its model was fetched; search works the same
+/// without it.
+pub fn load_reranker(data: &DataDir, cfg: &SearchConfig) -> RerankerChoice {
+    let none = |note: String| RerankerChoice {
+        reranker: None,
+        note,
+    };
+    if cfg.rerank_candidates == 0 {
+        return none("reranker off (search.rerank_candidates = 0)".into());
+    }
+    match cfg.reranker.trim() {
+        "off" => none("reranker off (search.reranker = \"off\")".into()),
+        "fake" => RerankerChoice {
+            reranker: Some(Arc::new(FakeReranker)),
+            note: "fake test reranker (search.reranker = \"fake\"); not for real use".into(),
+        },
+        "auto" | "onnx" | "" => {
+            let Some(spec) = spec_of(&cfg.rerank_model, ModelKind::Reranker) else {
+                return none(format!("unknown reranker model {:?}", cfg.rerank_model));
+            };
+            if !is_installed(data, spec) {
+                return none(format!(
+                    "no reranker; model {} not fetched (cmr models fetch {})",
+                    spec.name, spec.name
+                ));
+            }
+            load_onnx_reranker(data, spec)
+        }
+        other => none(format!(
+            "unknown search.reranker {other:?} (auto, onnx, fake, off); no reranker"
+        )),
+    }
+}
+
+/// What [`load_reranker`] would pick, without loading the model (for
+/// `status` and `doctor`).
+pub fn load_reranker_note(data: &DataDir, cfg: &SearchConfig) -> String {
+    if cfg.rerank_candidates == 0 {
+        return "no reranker (search.rerank_candidates = 0)".into();
+    }
+    match cfg.reranker.trim() {
+        "off" => "no reranker (search.reranker = \"off\")".into(),
+        "fake" => "fake test reranker".into(),
+        "auto" | "onnx" | "" => match spec_of(&cfg.rerank_model, ModelKind::Reranker) {
+            Some(s) if is_installed(data, s) => format!(
+                "reranker {} reads the top {}",
+                s.name, cfg.rerank_candidates
+            ),
+            Some(s) => format!("no reranker (optional: cmr models fetch {})", s.name),
+            None => format!("unknown reranker model {:?}", cfg.rerank_model),
+        },
+        other => format!("unknown search.reranker {other:?}"),
+    }
+}
+
+#[cfg(feature = "onnx")]
+fn load_onnx_reranker(data: &DataDir, spec: &ModelSpec) -> RerankerChoice {
+    match crate::onnx::OnnxReranker::load(&model_dir(data, spec), spec) {
+        Ok(r) => RerankerChoice {
+            reranker: Some(Arc::new(r)),
+            note: format!("reranker {} (local, ONNX)", spec.name),
+        },
+        Err(e) => RerankerChoice {
+            reranker: None,
+            note: format!("reranker {} failed to load: {e}", spec.name),
+        },
+    }
+}
+
+#[cfg(not(feature = "onnx"))]
+fn load_onnx_reranker(_data: &DataDir, spec: &ModelSpec) -> RerankerChoice {
+    RerankerChoice {
+        reranker: None,
+        note: format!("reranker {} needs the `onnx` feature", spec.name),
+    }
+}
+
 pub fn configured_model_id(cfg: &SearchConfig) -> Option<String> {
     match cfg.embedder.trim() {
         "off" => None,
         "fake" => Some(crate::embed::FAKE_MODEL_ID.to_string()),
-        _ => spec(&cfg.model).map(|s| s.name.to_string()),
+        _ => spec_of(&cfg.model, ModelKind::Embedder).map(|s| s.name.to_string()),
     }
 }
 

@@ -475,10 +475,10 @@ pub fn models_list(data: DataDir) -> Result<(), String> {
             "not fetched"
         };
         println!(
-            "{}\t{}\t{} dims\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             m.name,
+            m.kind.as_str(),
             m.licence,
-            m.dim,
             state,
             models::model_dir(&data, m).display()
         );
@@ -486,6 +486,10 @@ pub fn models_list(data: DataDir) -> Result<(), String> {
     println!(
         "search.embedder = {:?}, search.model = {:?}",
         cfg.search.embedder, cfg.search.model
+    );
+    println!(
+        "search.reranker = {:?}, search.rerank_model = {:?}",
+        cfg.search.reranker, cfg.search.rerank_model
     );
     Ok(())
 }
@@ -501,7 +505,14 @@ pub fn models_fetch(data: DataDir, name: Option<String>) -> Result<(), String> {
     );
     let dir = models::fetch(&data, spec, |line| println!("  {line}"))?;
     println!("installed in {}", dir.display());
-    println!("the worker adds vectors to existing records in the background (cmr worker restart)");
+    match spec.kind {
+        models::ModelKind::Embedder => println!(
+            "the worker adds vectors to existing records in the background (cmr worker restart)"
+        ),
+        models::ModelKind::Reranker => {
+            println!("search uses it from now on (the worker after `cmr worker restart`)")
+        }
+    }
     Ok(())
 }
 
@@ -555,7 +566,8 @@ pub fn search_line(data: &DataDir, cfg: &Config, store: &Store) -> String {
             None => format!("keyword only; unknown model {:?}", cfg.search.model),
         },
     };
-    format!("search: {state}")
+    let rerank = models::load_reranker_note(data, &cfg.search);
+    format!("search: {state}; {rerank}")
 }
 
 pub fn status(data: DataDir) -> Result<(), String> {

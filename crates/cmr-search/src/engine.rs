@@ -12,14 +12,19 @@
 //!   up to `entity_boost` of a first place in one list added to its score.
 //!   A name many memories share lifts each of them less. It reorders the
 //!   candidates and never adds one.
+//! - Reranker (mem0's, optional, relevance order): a cross-encoder reads the
+//!   query with each of the best `rerank_candidates` records. Its order and
+//!   the order above are fused by RRF, so it reorders those records and
+//!   never drops or adds one. Records past them keep their places.
 
 use std::collections::{HashMap, HashSet};
 
 use cmr_storage::{now_ms, Db, DocKind, Observation, Summary, UserPrompt};
 
-use crate::embed::{cosine, Embedder};
+use crate::embed::{cosine, observation_text, prompt_text, summary_text, Embedder};
 use crate::filters::{Categories, Filters, OrderBy};
 use crate::keyword::{self, Hit, KeywordMode};
+use crate::rerank::Reranker;
 
 /// RRF constant, as claude-mem (`src/shared/reciprocal-rank-fusion.ts`).
 pub const RRF_K: f64 = 60.0;
@@ -60,6 +65,8 @@ pub struct SearchOptions {
     pub min_similarity: f32,
     /// Entity boost weight, 0 (off) to 1.
     pub entity_boost: f32,
+    /// How many of the best records the reranker reads (0 = none).
+    pub rerank_candidates: usize,
 }
 
 impl Default for SearchOptions {
@@ -68,6 +75,7 @@ impl Default for SearchOptions {
             recency_days: 90,
             min_similarity: 0.25,
             entity_boost: 0.5,
+            rerank_candidates: 20,
         }
     }
 }
@@ -96,6 +104,8 @@ pub struct SearchResults {
     pub prompts: Vec<UserPrompt>,
     pub strategy: Option<Strategy>,
     pub keyword_mode: Option<KeywordMode>,
+    /// True when the reranker reordered the results.
+    pub reranked: bool,
 }
 
 impl SearchResults {
@@ -107,6 +117,8 @@ impl SearchResults {
 pub struct Searcher<'a> {
     pub db: Db<'a>,
     pub embedder: Option<&'a dyn Embedder>,
+    /// Optional; set it after [`Searcher::new`].
+    pub reranker: Option<&'a dyn Reranker>,
     pub options: SearchOptions,
 }
 
@@ -155,6 +167,7 @@ impl<'a> Searcher<'a> {
         Searcher {
             db,
             embedder,
+            reranker: None,
             options: SearchOptions::default(),
         }
     }
@@ -322,6 +335,97 @@ impl<'a> Searcher<'a> {
         Ok((merged, Strategy::Hybrid, Some(mode)))
     }
 
+    /// The text the reranker reads for each record, by id.
+    fn texts(
+        &self,
+        kind: DocKind,
+        ids: &[i64],
+        filters: &Filters,
+    ) -> Result<HashMap<i64, String>, String> {
+        let e = |x: cmr_storage::Error| x.to_string();
+        let scope = &filters.scope;
+        Ok(match kind {
+            DocKind::Observation => self
+                .db
+                .observations_by_ids(ids, scope)
+                .map_err(e)?
+                .iter()
+                .map(|o| (o.id, observation_text(o)))
+                .collect(),
+            DocKind::Summary => self
+                .db
+                .summaries_by_ids(ids, scope)
+                .map_err(e)?
+                .iter()
+                .map(|s| (s.id, summary_text(s)))
+                .collect(),
+            DocKind::Prompt => self
+                .db
+                .prompts_by_ids(ids, scope)
+                .map_err(e)?
+                .iter()
+                .map(|p| (p.id, prompt_text(p)))
+                .collect(),
+        })
+    }
+
+    /// Reorders the best `rerank_candidates` hits: RRF of their current
+    /// order and the reranker's, ties to the higher reranker score. If the
+    /// reranker fails, the order is kept.
+    fn rerank(
+        &self,
+        reranker: &dyn Reranker,
+        kind: DocKind,
+        query: &str,
+        filters: &Filters,
+        mut hits: Vec<Hit>,
+    ) -> Result<Vec<Hit>, String> {
+        let n = hits.len().min(self.options.rerank_candidates);
+        if n < 2 {
+            return Ok(hits);
+        }
+        let ids: Vec<i64> = hits[..n].iter().map(|h| h.id).collect();
+        let texts = self.texts(kind, &ids, filters)?;
+        let passages: Vec<&str> = ids
+            .iter()
+            .map(|id| texts.get(id).map(String::as_str).unwrap_or(""))
+            .collect();
+        let Ok(scores) = reranker.score(query, &passages) else {
+            return Ok(hits);
+        };
+        if scores.len() != n {
+            return Ok(hits);
+        }
+        let mut by_score: Vec<usize> = (0..n).collect();
+        by_score.sort_by(|a, b| {
+            scores[*b]
+                .partial_cmp(&scores[*a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(b))
+        });
+        let mut rr_rank = vec![0usize; n];
+        for (rank, i) in by_score.iter().enumerate() {
+            rr_rank[*i] = rank;
+        }
+        let fused =
+            |i: usize| 1.0 / (RRF_K + i as f64 + 1.0) + 1.0 / (RRF_K + rr_rank[i] as f64 + 1.0);
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|a, b| {
+            fused(*b)
+                .partial_cmp(&fused(*a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(
+                    scores[*b]
+                        .partial_cmp(&scores[*a])
+                        .unwrap_or(std::cmp::Ordering::Equal),
+                )
+                .then(a.cmp(b))
+        });
+        let head: Vec<Hit> = order.iter().map(|i| hits[*i]).collect();
+        hits.splice(..n, head);
+        Ok(hits)
+    }
+
     /// Runs a search and loads the records.
     pub fn search(&self, req: &SearchRequest) -> Result<SearchResults, String> {
         let query_vec = match (req.query.as_deref(), self.embedder) {
@@ -329,6 +433,15 @@ impl<'a> Searcher<'a> {
             _ => None,
         };
         let want = req.offset + req.limit.max(1);
+        let reranker = self
+            .reranker
+            .filter(|_| req.order == OrderBy::Relevance && self.options.rerank_candidates > 0);
+        // The reranker reads the best `rerank_candidates`, even for a
+        // shorter page.
+        let pool = match (reranker, req.query.as_deref()) {
+            (Some(_), Some(_)) => want.max(self.options.rerank_candidates),
+            _ => want,
+        };
         let mut out = SearchResults::default();
         let page = |hits: Vec<Hit>| -> Vec<i64> {
             hits.into_iter()
@@ -342,7 +455,13 @@ impl<'a> Searcher<'a> {
             if !req.categories.includes(kind) {
                 continue;
             }
-            let (hits, strategy, mode) = self.kind_hits(kind, req, query_vec.as_deref(), want)?;
+            let (mut hits, strategy, mode) =
+                self.kind_hits(kind, req, query_vec.as_deref(), pool)?;
+            if let (Some(r), Some(q)) = (reranker, req.query.as_deref()) {
+                hits = self.rerank(r, kind, q, &req.filters, hits)?;
+                out.reranked = true;
+            }
+            hits.truncate(want);
             out.strategy = Some(strategy);
             if kind == DocKind::Observation || out.keyword_mode.is_none() {
                 out.keyword_mode = mode.or(out.keyword_mode);

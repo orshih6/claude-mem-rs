@@ -410,6 +410,9 @@ async fn similar_memories(
         recency_days: state.config.search.recency_days,
         min_similarity: state.config.search.min_similarity,
         entity_boost: state.config.search.entity_boost,
+        // The duplicate check runs on every tool event: no reranker, so the
+        // queue keeps its pace.
+        rerank_candidates: 0,
     };
     let found = with_db(state, move |s| {
         let embedder = st.query_embedder();
