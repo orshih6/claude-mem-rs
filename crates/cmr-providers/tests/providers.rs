@@ -391,3 +391,66 @@ fn chain_skips_missing_claude() {
     assert_eq!(names, vec!["none"]);
     assert!(chain.notes[0].contains("not found"));
 }
+
+/// `oauth_token_file`: the token reaches the child as
+/// CLAUDE_CODE_OAUTH_TOKEN (trimmed); a missing or empty file is an auth
+/// error and the child is not run.
+#[cfg(unix)]
+#[tokio::test]
+async fn claude_cli_passes_the_oauth_token_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let reply =
+        serde_json::to_string(&json!({"type": "result", "is_error": false, "result": GOOD_OBS}))
+            .unwrap();
+    let script = stub_script(
+        dir.path(),
+        &format!(
+            "printf '%s' \"$CLAUDE_CODE_OAUTH_TOKEN\" > \"$(dirname \"$0\")/token.txt\"\ncat <<'EOF'\n{reply}\nEOF"
+        ),
+    );
+    let token_file = dir.path().join("oauth-token");
+    std::fs::write(&token_file, "sk-ant-oat01-test\n").unwrap();
+    let with = |file: String| {
+        let pc = ProviderConfig {
+            kind: "claude-cli".into(),
+            command: Some(script.clone()),
+            model: Some("haiku".into()),
+            oauth_token_file: Some(file),
+            ..Default::default()
+        };
+        ModelCompressor {
+            model: ClaudeCli::new("claude", &pc, Duration::from_secs(10)),
+            mode: Mode::code(),
+        }
+    };
+    let c = with(token_file.display().to_string());
+    assert!(matches!(
+        c.observe(&job()).await.unwrap(),
+        Observed::Observations(_)
+    ));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("token.txt")).unwrap(),
+        "sk-ant-oat01-test"
+    );
+
+    std::fs::remove_file(dir.path().join("token.txt")).unwrap();
+    for bad in ["missing-token", "empty-token"] {
+        if bad == "empty-token" {
+            std::fs::write(dir.path().join(bad), " \n").unwrap();
+        }
+        let c = with(dir.path().join(bad).display().to_string());
+        assert!(
+            matches!(c.observe(&job()).await, Err(ProviderError::Auth(_))),
+            "{bad}"
+        );
+    }
+    assert!(!dir.path().join("token.txt").exists(), "child not run");
+
+    // Without the option, the child gets no token from cmr.
+    let c = cli(script.clone(), Duration::from_secs(10));
+    c.observe(&job()).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("token.txt")).unwrap(),
+        ""
+    );
+}

@@ -33,6 +33,7 @@ pub struct ClaudeCli {
     command: String,
     model: String,
     extra_args: Vec<String>,
+    oauth_token_file: Option<String>,
     timeout: Duration,
 }
 
@@ -43,6 +44,7 @@ impl ClaudeCli {
             command: pc.command.clone().unwrap_or_else(|| "claude".into()),
             model: pc.model.clone().unwrap_or_else(|| "haiku".into()),
             extra_args: pc.extra_args.clone(),
+            oauth_token_file: pc.oauth_token_file.clone(),
             timeout,
         }
     }
@@ -181,6 +183,28 @@ pub fn find_command(command: &str) -> Option<PathBuf> {
         .find(|c| c.is_file())
 }
 
+/// Reads `oauth_token_file` (`~/` is the home directory). An unreadable or
+/// empty file is an auth error, which pauses the provider.
+fn read_token_file(file: &str) -> Result<String, ProviderError> {
+    let path = match file.strip_prefix("~/") {
+        Some(rest) => match std::env::var_os("HOME") {
+            Some(h) => PathBuf::from(h).join(rest),
+            None => PathBuf::from(file),
+        },
+        None => PathBuf::from(file),
+    };
+    let token = std::fs::read_to_string(&path)
+        .map_err(|e| ProviderError::Auth(format!("oauth_token_file {}: {e}", path.display())))?;
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err(ProviderError::Auth(format!(
+            "oauth_token_file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(token)
+}
+
 fn classify_failure(text: &str) -> ProviderError {
     let lower = text.to_lowercase();
     let short: String = text.chars().take(300).collect();
@@ -225,8 +249,17 @@ impl TextModel for ClaudeCli {
         // A fresh directory with a random name, mode 0700 on Unix, made by
         // this run (never one another local user created first), and
         // removed when `workdir` drops: after success, failure or timeout.
+        let token = self
+            .oauth_token_file
+            .as_deref()
+            .map(read_token_file)
+            .transpose()?;
         let workdir = observer_workdir()?;
-        let mut child = tokio::process::Command::new(cmd)
+        let mut command = tokio::process::Command::new(cmd);
+        if let Some(t) = token {
+            command.env("CLAUDE_CODE_OAUTH_TOKEN", t);
+        }
+        let mut child = command
             .args(observer_args(&self.model, &self.extra_args))
             .current_dir(workdir.path())
             .env(cmr_core::INTERNAL_ENV, "1")

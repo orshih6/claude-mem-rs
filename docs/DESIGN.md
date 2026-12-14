@@ -808,6 +808,15 @@ Providers and the chain:
   allow list of 4.4 make the provider unavailable with a message naming
   the refused entry and the allowed flags. A reply with `is_error` or a
   failed exit is classified as quota, auth or other from its text.
+- `oauth_token_file` (optional, cmr's own): a file with an OAuth token
+  from `claude setup-token`. The token is read for each call and passed
+  to the child as `CLAUDE_CODE_OAUTH_TOKEN`, never logged or stored. A
+  missing or empty file is an auth error, which pauses the provider. Why:
+  the worker inherits the environment of the hook that started it, not
+  the user's shell. A `claude` whose stored login is an API key with no
+  credit (seen on the owner's Mac from 2026-12-08, where the shell adds
+  the token in a wrapper) failed with "Credit balance is too low", and
+  every item fell back to `none` for days.
 - Order of handling for one item: each provider in turn; a paused provider
   is skipped. Bad output is retried once with the schema restated (in the
   model wrapper). Unavailable, timeout, bad output and other errors move to
