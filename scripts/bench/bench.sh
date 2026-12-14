@@ -7,6 +7,9 @@
 #   3. 200 tool events in one session, then idle memory of the background
 #      processes
 #   4. each hook N times, wall time per call (start, stdin, work, exit)
+#   5. SessionStart again N times with ACT-R reinforcement ranking on
+#      (alpha 1: cmr context.reinforce_alpha, claude-mem
+#      CLAUDE_MEM_REINFORCE_ALPHA)
 # Prints `key value` lines.
 set -euo pipefail
 tool=${1:?usage: bench.sh cmr|claude-mem}
@@ -79,6 +82,16 @@ timeit SessionStart "$ev_start" '{"hook_event_name":"SessionStart","session_id":
 timeit UserPromptSubmit "$ev_prompt" '{"hook_event_name":"UserPromptSubmit","session_id":"p%i","cwd":"'$cwd'","prompt":"Fix the login timeout"}'
 timeit PreToolUse "$ev_pre" '{"hook_event_name":"PreToolUse","session_id":"r%i","cwd":"'$cwd'","tool_name":"Read","tool_input":{"file_path":"'$cwd'/src/login.rs"}}'
 timeit PostToolUse "$ev_post" '{"hook_event_name":"PostToolUse","session_id":"m1","cwd":"'$cwd'","tool_name":"Bash","tool_use_id":"x%i","tool_input":{"command":"ls"},"tool_response":{"stdout":"a b"}}'
+
+# Reinforcement ranking on: a 5x wider pool, scored and re-ranked.
+case $tool in
+  cmr) export CMR_CONTEXT_REINFORCE_ALPHA=1 ;;
+  claude-mem)
+    bun -e 'const fs = require("fs"); const f = process.env.HOME + "/.claude-mem/settings.json";
+      let s = {}; try { s = JSON.parse(fs.readFileSync(f, "utf8")); } catch {}
+      s.CLAUDE_MEM_REINFORCE_ALPHA = "1"; fs.writeFileSync(f, JSON.stringify(s, null, 2));' ;;
+esac
+timeit SessionStartRanked "$ev_start" '{"hook_event_name":"SessionStart","session_id":"k%i","source":"startup","cwd":"'$cwd'"}'
 
 sleep 5
 rss=0

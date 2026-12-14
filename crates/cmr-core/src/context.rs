@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Local, TimeZone};
-use cmr_storage::{Db, Observation, ProjectScope, Summary};
+use cmr_storage::{reinforce, Db, Observation, ProjectScope, Summary};
 
 use crate::config::ContextConfig;
 use crate::mode::Mode;
@@ -52,6 +52,8 @@ pub struct ContextRequest<'a> {
     pub config: &'a ContextConfig,
     /// Failed queue items, for the one-line notice.
     pub failed_items: i64,
+    /// "Now" for reinforcement ranking, epoch ms; `None` is the clock.
+    pub now_ms: Option<i64>,
 }
 
 /// The rendered context plus what it contains.
@@ -74,19 +76,27 @@ struct RenderConfig {
 pub fn build_context(db: &Db<'_>, req: &ContextRequest<'_>) -> cmr_storage::Result<BuiltContext> {
     let types = req.mode.type_ids();
     let concepts: HashSet<String> = req.mode.concept_ids().into_iter().collect();
+    // Opt-in ACT-R ranking (claude-mem's queryObservationsMulti): with
+    // reinforce_alpha above 0, take a wider newest-first pool and let
+    // re-confirmed older observations climb into the window. With 0 the pool
+    // is exactly the count: the N newest, unchanged.
+    let count = req.config.observations;
+    let alpha = req.config.reinforce_alpha;
+    let pool_len = reinforce::pool_size(count, alpha);
     // Over-fetch, then apply the concept and main-agent filters claude-mem
     // applies in SQL.
-    let fetched =
-        db.recent_observations(req.scope, &types, req.config.observations * 4 + 20, None)?;
-    let observations: Vec<Observation> = fetched
+    let fetched = db.recent_observations(req.scope, &types, pool_len * 4 + 20, None)?;
+    let pool: Vec<Observation> = fetched
         .into_iter()
         .filter(|o| o.agent_id.is_none())
         .filter(|o| {
             o.memory_session_id.starts_with("manual-")
                 || o.concepts.iter().any(|c| concepts.contains(c))
         })
-        .take(req.config.observations)
+        .take(pool_len)
         .collect();
+    let now = req.now_ms.unwrap_or_else(cmr_storage::now_ms);
+    let observations = reinforce::rank_by_strength(pool, count, alpha, now);
     let summaries = db.recent_summaries(req.scope, req.config.sessions + 1, None)?;
 
     let header = header_lines(req);
@@ -461,6 +471,7 @@ mod tests {
             mode,
             config: cfg,
             failed_items: 0,
+            now_ms: None,
         }
     }
 
@@ -508,6 +519,68 @@ mod tests {
         assert!(!c.observation_ids.is_empty() && c.observation_ids.len() < 50);
         // The newest observations survive.
         assert_eq!(c.observation_ids[0], 50);
+    }
+
+    /// With reinforce_alpha above 0, an old observation that was re-confirmed
+    /// often takes a slot from a newer one; the newest quarter is always kept.
+    /// With 0 the same data gives the N newest.
+    #[test]
+    fn reinforcement_ranking_lets_old_rows_climb() {
+        let store = Store::open_in_memory().unwrap();
+        // Rows 0..40, one per day ending today-ish; row 0 is 39 days old.
+        let day = 86_400_000_i64;
+        let now = 1_780_000_000_000_i64;
+        let db = store.db();
+        let (s, _) = db
+            .get_or_create_session(&NewSession {
+                content_session_id: "c1".into(),
+                project: "proj".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut ids = Vec::new();
+        for i in 0..40_i64 {
+            let o = db
+                .insert_observation(&NewObservation {
+                    memory_session_id: s.memory_session_id.clone(),
+                    project: "proj".into(),
+                    obs_type: "change".into(),
+                    title: Some(format!("Changed thing {i}")),
+                    narrative: Some("n".into()),
+                    concepts: vec!["what-changed".into()],
+                    created_at_epoch: Some(now - (39 - i) * day),
+                    ..Default::default()
+                })
+                .unwrap();
+            ids.push(o.id);
+        }
+        let old = ids[0];
+        for k in 1..=6 {
+            db.reinforce_observation(old, now - k * day).unwrap();
+        }
+
+        let mode = Mode::code();
+        let scope = ProjectScope::one("proj");
+        let mut cfg = ContextConfig {
+            observations: 8,
+            ..Default::default()
+        };
+        let pick = |cfg: &ContextConfig| {
+            let mut r = req(&mode, cfg, &scope);
+            r.now_ms = Some(now);
+            build_context(&store.db(), &r).unwrap().observation_ids
+        };
+        let newest: Vec<i64> = ids.iter().rev().take(8).copied().collect();
+        assert_eq!(pick(&cfg), newest);
+        cfg.reinforce_alpha = 1.0;
+        let ranked = pick(&cfg);
+        assert_eq!(ranked.len(), 8);
+        assert_eq!(*ranked.last().unwrap(), old, "the reinforced row climbs in");
+        assert_eq!(ranked[..2], newest[..2], "the recency head stays");
+        assert!(
+            !ranked.contains(&newest[7]),
+            "the oldest of the newest 8 leaves"
+        );
     }
 
     #[test]

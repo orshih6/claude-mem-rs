@@ -847,8 +847,8 @@ fn import_observation(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut Impo
         "INSERT INTO observations (memory_session_id, project, merged_into_project, type, title, subtitle,
             narrative, text, facts, concepts, files_read, files_modified, prompt_number, discovery_tokens,
             content_hash, generated_by, agent_type, agent_id, metadata, occurrence_count, relevance_count,
-            created_at_epoch, extra)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+            created_at_epoch, extra, reinforcement_dates, last_reinforced)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params_from_iter([
             SqlValue::Text(memory),
             SqlValue::Text(project),
@@ -873,6 +873,8 @@ fn import_observation(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut Impo
             SqlValue::Integer(int(row, "relevance_count").unwrap_or(0)),
             SqlValue::Integer(created),
             opt(extra_of(row, columns_of("observations"))),
+            opt(reinforcement_of(row)),
+            opt(text(row, "last_reinforced")),
         ]),
     )?;
     let id = conn.last_insert_rowid();
@@ -881,6 +883,17 @@ fn import_observation(db: &Db<'_>, row: &Row, maps: &mut Maps, report: &mut Impo
     let modified: Vec<String> = serde_json::from_str(&files_modified).unwrap_or_default();
     db.index_observation_files(id, &read, &modified)?;
     Ok(Outcome::Imported)
+}
+
+/// claude-mem's `reinforcement_dates`, kept only if it reads as a history
+/// (the ranking tolerates anything, but a stored value should be clean).
+fn reinforcement_of(row: &Row) -> Option<String> {
+    let raw = text(row, "reinforcement_dates")?;
+    let dates = cmr_storage::reinforce::parse_dates(Some(&raw));
+    if dates.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&dates).ok()
 }
 
 fn opt(v: Option<String>) -> SqlValue {

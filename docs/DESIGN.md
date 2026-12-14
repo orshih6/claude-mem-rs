@@ -230,7 +230,7 @@ tables. Decisions:
 | claude-mem table | What it holds | Decision |
 |---|---|---|
 | `sdk_sessions` | One row per agent session: `content_session_id` (agent's id), `memory_session_id`, project, platform, first prompt, status, prompt counter, cwd | **Keep** as `sessions`. `memory_session_id` is always set (claude-mem fills it later from the SDK). |
-| `observations` | The compressed records, plus sync, reinforcement and dedup columns | **Keep** as `observations` with the same content columns. Sync and reinforcement columns go to `extra` on import. |
+| `observations` | The compressed records, plus sync, reinforcement and dedup columns | **Keep** as `observations` with the same content columns. Sync columns go to `extra` on import. Reinforcement columns (`reinforcement_dates`, `last_reinforced`) were added in migration 3 and are copied (4.11). |
 | `session_summaries` | Summaries | **Keep** as `summaries`. |
 | `user_prompts`, `private_prompt_turns` | Prompts; turns that were entirely private | **Keep**, merged into `user_prompts` with an `is_private` flag. |
 | `observation_files` | Path index | **Keep** with a `kind` (read or modified). |
@@ -265,7 +265,7 @@ from a newer build is refused. Shipped migrations are never edited.
 | What is injected | A pointer to `~/.claude-mem/RULES-AND-TOOLS.md`, work state, the last reply (off), then per day: rows `<id> <time> <emoji> <title>`, summary rows `S<id> <request>`, the newest N with narrative or facts, then the last summary's fields | `src/services/context/ContextBuilder.ts`, `sections/*`, `formatters/AgentFormatter.ts`, `HeaderRenderer.ts`, `SummaryRenderer.ts` | **Keep** the timeline format (ids, times, type emoji, summary rows, last summary fields). **Change** the header: a short inline legend and tool hint instead of a pointer to a separate file. Work state dropped. |
 | Selection | 50 newest observations (`CLAUDE_MEM_CONTEXT_OBSERVATIONS`), 10 summaries (`_SESSION_COUNT`), filtered by the mode's types and concepts, main agent only, project and merged projects | `src/services/context/ObservationCompiler.ts:131-401`, `ContextConfigLoader.ts` | **Keep**, with the same defaults. |
 | Sizing | Hard limit of 10,000 characters; render, measure, drop narratives, then the last summary, then halve counts; binary search | `src/services/context/ContextBudget.ts` | **Keep** the 10,000 character limit and the order of reductions. |
-| Reinforcement ranking | ACT-R re-ranking, off by default (`CLAUDE_MEM_REINFORCE_ALPHA=0`) | `src/services/reinforcement/` | **Drop** for now. `relevance_count` is stored for later ranking. |
+| Reinforcement ranking | ACT-R re-ranking, off by default (`CLAUDE_MEM_REINFORCE_ALPHA=0`) | `src/services/reinforcement/` | **Keep** since 2026-12-14 (owner's request): `context.reinforce_alpha`, off by default as there. See 4.11. |
 | Terminal banner | Coloured copy in `systemMessage` | `src/cli/handlers/context.ts:835` | **Keep**, short and optional. |
 | Notices | Onboarding, stale OAuth, cmem gateway fallback, trial days, release notes | `src/cli/handlers/context.ts` | **Drop** all but a one-line "worker queue has N failed items" warning. |
 | File context (PreToolUse) | Up to 15 observations per file, one per session, ranked (+2 modified, +2 few files), dedup per session and file | `src/cli/handlers/file-context.ts`, `file-context-dedupe.ts` | **Keep**. The per-session dedup moves into `kv`. |
@@ -379,7 +379,7 @@ event JSON for scripts.
 | Work state (`work_state_*` tools, "still open" list) | `src/services/sqlite/work-state.ts`, `WorkStateRenderer.ts` | **Drop.** Agents have their own todo tools. |
 | Deliverables, advisor-call capture | `src/cli/deliverables-capture.ts`, `advisor_calls` | **Drop.** |
 | Media capture (screenshots to WebP, cloud upload) | `src/services/media/` | **Drop.** Images are replaced by a marker, as in the observer prompt. |
-| Reinforcement ranking | `src/services/reinforcement/` | **Drop** for now. |
+| Reinforcement ranking | `src/services/reinforcement/` | **Keep** (4.11). |
 | Near-duplicate review (IDF cosine) | `src/services/dedup/` | **Drop** for now; exact dedup kept. |
 | Mods: auto-clear, session-start card | `src/mods/` | **Drop.** |
 | Claude auto-memory ingest | `src/services/memory/` | **Drop.** |
@@ -527,6 +527,8 @@ show_last_summary = true            # CLAUDE_MEM_CONTEXT_SHOW_LAST_SUMMARY
 max_chars = 10000                   # claude-mem CONTEXT_OUTPUT_LIMIT
 file_context = true                 # PreToolUse file timeline
 semantic_inject = false             # CLAUDE_MEM_SEMANTIC_INJECT (step 3)
+reinforce_alpha = 0.0               # CLAUDE_MEM_REINFORCE_ALPHA; 0 = off (4.11)
+reinforce_on_fetch = true           # get_observations re-confirms (4.11)
 banner = true                       # one-line systemMessage at session start
 
 [search]
@@ -1316,6 +1318,70 @@ claude-mem's own storage code, which runs no worker. Recording hooks and
 the worker still needs rust-anything's sandbox to keep claude-mem's
 telemetry and worker from running, and it is not available here.
 
+### 4.11 ACT-R reinforcement ranking
+
+Added 2026-12-14 at the owner's request; dropped in step 1 (3.8). A port of
+claude-mem's `src/services/reinforcement/` (`strength.ts`, `rank.ts`,
+`persist.ts`) in `crates/cmr-storage/src/reinforce.rs`.
+
+**What it does.** SessionStart has no query, so it shows the N newest
+observations. With `context.reinforce_alpha` above 0 it takes a pool of the
+5N newest (at most 500), always keeps the newest quarter (at least 1), and
+fills the other slots by ACT-R base-level activation:
+
+```text
+score = ln(1 + age_created^-0.5 + alpha * sum(age_day^-0.5))
+```
+
+Ages are whole days, at least 1. The sum runs over the days the row was
+re-confirmed (the creation day is skipped). Ties go to the newer row, then
+to the earlier pool position. The result is returned newest first. With
+alpha 0 nothing changes: the pool is exactly N.
+
+**Storage.** Migration 3 adds `reinforcement_dates` (JSON list of UTC
+`YYYY-MM-DD`, at most 10, oldest dropped first) and `last_reinforced`, the
+same columns as claude-mem. A new row is seeded with its creation day, as
+there. Rows from before migration 3 keep NULL, which ranks the same. The
+importer copies both columns from a claude-mem database.
+
+**What re-confirms a row.**
+
+| Event | claude-mem | cmr |
+|---|---|---|
+| Exact duplicate write (same session, title and narrative) | Yes | Yes (`insert_observation`'s conflict path) |
+| Tier-0 cross-session duplicate title | Yes, only with `CLAUDE_MEM_DEDUP_ENABLED=true` (off by default) | No: near-duplicate dedup is dropped (3.7). With the `none` provider many titles repeat ("Ran cargo test") and would all be reinforced |
+| `get_observations` fetch by Claude | No | **Yes**, `context.reinforce_on_fetch` (default true). Asking for an observation's details is a use of it, which is what ACT-R counts. Search hits and rows shown in context do not count: context rows would reinforce themselves |
+
+Same-day repeats change nothing. `relevance_count` is not used for ranking:
+it also counts rows shown in context, so it would feed back into itself.
+
+**Parity.** `scripts/compare-reinforce/run.sh` runs claude-mem v17.2.0 in a
+container with `--network none`. Its own `SessionStore` writes 91 days of
+observations with dedup on, 20 durable facts seen again on 0 to 14 later
+days through its real write path. Its real selection (`queryObservationsMulti`)
+picks rows for alpha 0, 0.5, 1 and 2 and windows of 50 and 20. cmr imports that
+database and `cmr context` picks the same rows in all 8 cases (with alpha 1
+and N = 50, 19 durable facts climb into the window). Rows written at the same
+instant may be listed in either order by the two timelines. claude-mem's
+scores and rankings are kept as the fixture of
+`crates/cmr-storage/tests/reinforce_parity.rs`: every score matches to
+1e-12 and every ranking in exact order.
+
+**Cost.** `scripts/bench/run.sh` with `CMR_BIN` (a local Linux build) adds
+a SessionStart run with alpha 1 in both tools. Both `main` and this change
+were built the same way (thin LTO: fat LTO does not fit in the 2 GB Docker
+Desktop VM), mean of 3 runs, 2026-12-14:
+
+| What | cmr before | cmr after | claude-mem |
+|---|---|---|---|
+| SessionStart hook | 2.3 ms | 2.5 ms | 70.6 ms |
+| SessionStart hook, alpha 1 | | 2.2 ms | 73.5 ms |
+| Worker memory, idle | 9.1 MiB | 9.2 MiB | 159 MiB |
+
+The differences in cmr are within run-to-run noise. With 200 observations
+the pool is the whole project, so this is the most ranking work the
+benchmark can ask for.
+
 ## 5. Improvements over claude-mem
 
 Each one is a stated change in behaviour.
@@ -1339,6 +1405,7 @@ Each one is a stated change in behaviour.
 | 15 | Real tests for the cost and crash rules | Queue recovery after a real process abort is tested (`crates/cmr-storage/tests/queue.rs`). |
 | 16 | Deletes really delete | Rows, FTS entries, vectors and `kv` marks go together; `secure_delete`, and after a project or full delete `VACUUM` and a WAL checkpoint, so the text is gone from disk (4.9). |
 | 17 | Filters that apply | A concept or type filter no longer returns unfiltered summaries and prompts (4.9). |
+| 18 | Reinforcement that happens | claude-mem re-confirms an observation only on a duplicate write, and its cross-session duplicate check is off by default, so with defaults its ACT-R ranking has almost nothing to rank by. cmr also counts a `get_observations` fetch (4.11). |
 
 ## 6. Test plan
 

@@ -9,7 +9,7 @@ use crate::{
 const COLUMNS: &str = "o.id, o.memory_session_id, o.project, o.merged_into_project, o.type, o.title, \
      o.subtitle, o.narrative, o.text, o.facts, o.concepts, o.files_read, o.files_modified, \
      o.prompt_number, o.discovery_tokens, o.content_hash, o.generated_by, o.agent_type, o.agent_id, \
-     o.metadata, o.occurrence_count, o.relevance_count, o.created_at_epoch";
+     o.metadata, o.occurrence_count, o.relevance_count, o.created_at_epoch, o.reinforcement_dates";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Observation> {
     let metadata: Option<String> = r.get(19)?;
@@ -37,6 +37,9 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Observation> {
         occurrence_count: r.get(20)?,
         relevance_count: r.get(21)?,
         created_at_epoch: r.get(22)?,
+        reinforcement_dates: crate::reinforce::parse_dates(
+            r.get::<_, Option<String>>(23)?.as_deref(),
+        ),
     })
 }
 
@@ -91,12 +94,18 @@ impl Db<'_> {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let created = new.created_at_epoch.unwrap_or_else(now_ms);
+        // claude-mem seeds the history with the creation day; ranking skips
+        // that day, so it only takes one of the ten slots, as there.
+        let seed_day = crate::reinforce::iso_day(crate::reinforce::epoch_ms(created));
+        let seed = serde_json::to_string(&[&seed_day])?;
         self.atomic(|| {
             let (id, count): (i64, i64) = self.conn.query_row(
                 "INSERT INTO observations (memory_session_id, project, type, title, subtitle, narrative, text,
                     facts, concepts, files_read, files_modified, prompt_number, discovery_tokens, content_hash,
-                    generated_by, agent_type, agent_id, metadata, created_at_epoch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                    generated_by, agent_type, agent_id, metadata, created_at_epoch,
+                    reinforcement_dates, last_reinforced)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
                  ON CONFLICT (memory_session_id, content_hash)
                  DO UPDATE SET occurrence_count = occurrence_count + 1
                  RETURNING id, occurrence_count",
@@ -119,13 +128,19 @@ impl Db<'_> {
                     new.agent_type,
                     new.agent_id,
                     metadata,
-                    new.created_at_epoch.unwrap_or_else(now_ms),
+                    created,
+                    seed,
+                    seed_day,
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let inserted = count == 1;
             if inserted {
                 self.index_observation_files(id, &new.files_read, &new.files_modified)?;
+            } else {
+                // An exact duplicate re-confirms the stored row (claude-mem's
+                // storeObservations does the same on every duplicate path).
+                self.reinforce_observation(id, created)?;
             }
             Ok(StoredObservation { id, inserted })
         })
@@ -265,6 +280,45 @@ impl Db<'_> {
                 stmt.execute([id])?;
             }
             Ok(())
+        })
+    }
+
+    /// Records a re-confirmation of an observation on the UTC day of `at_ms`
+    /// (claude-mem's `reinforceObservation`). A second one on the same day
+    /// changes nothing. Returns whether the row changed.
+    pub fn reinforce_observation(&self, id: i64, at_ms: i64) -> Result<bool> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT reinforcement_dates FROM observations WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else { return Ok(false) };
+        let current = crate::reinforce::parse_dates(raw.as_deref());
+        let day = crate::reinforce::iso_day(crate::reinforce::epoch_ms(at_ms));
+        let Some(next) = crate::reinforce::append_day(&current, &day) else {
+            return Ok(false);
+        };
+        self.conn.execute(
+            "UPDATE observations SET reinforcement_dates = ?2, last_reinforced = ?3 WHERE id = ?1",
+            params![id, serde_json::to_string(&next)?, next.last()],
+        )?;
+        Ok(true)
+    }
+
+    /// [`Self::reinforce_observation`] for several rows, in one transaction.
+    /// Returns how many changed.
+    pub fn reinforce_observations(&self, ids: &[i64], at_ms: i64) -> Result<usize> {
+        self.atomic(|| {
+            let mut changed = 0;
+            for id in ids {
+                if self.reinforce_observation(*id, at_ms)? {
+                    changed += 1;
+                }
+            }
+            Ok(changed)
         })
     }
 

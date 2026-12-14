@@ -372,3 +372,65 @@ fn hybrid_search_through_the_server() {
     );
     assert!(env.run(&["worker", "stop"]).status.success());
 }
+
+/// get_observations counts as a re-confirmation of what it returns (design
+/// 4.11); the search index does not, and neither does a second fetch the
+/// same day. `reinforce_on_fetch = false` turns it off.
+#[test]
+fn get_observations_reinforces_what_it_returns() {
+    let env = common::filled("off");
+    let read = id_of(&env, "Read src/login.rs");
+    let edit = id_of(&env, "Edited src/login.rs");
+    // Make both rows ten days old, with only their creation day.
+    env.db()
+        .execute_batch(
+            "UPDATE observations SET created_at_epoch = created_at_epoch - 864000000,
+               reinforcement_dates = json_array('2000-01-01'), last_reinforced = '2000-01-01'",
+        )
+        .unwrap();
+    let dates = |id: i64| -> String {
+        env.db()
+            .query_row(
+                "SELECT reinforcement_dates FROM observations WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let mut m = Mcp::start(&env);
+    let (_, err) = m.call("search", json!({"query": "login"}));
+    assert!(!err);
+    assert_eq!(
+        dates(read),
+        r#"["2000-01-01"]"#,
+        "search does not reinforce"
+    );
+    let (_, err) = m.call("get_observations", json!({"ids": [read]}));
+    assert!(!err);
+    let today: String = env
+        .db()
+        .query_row("SELECT date('now')", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dates(read), format!(r#"["2000-01-01","{today}"]"#));
+    let (_, err) = m.call("get_observations", json!({"ids": [read]}));
+    assert!(!err);
+    assert_eq!(
+        dates(read),
+        format!(r#"["2000-01-01","{today}"]"#),
+        "same day"
+    );
+    drop(m);
+
+    std::fs::write(
+        env.data.join("config.toml"),
+        format!(
+            "{}\n[context]\nreinforce_on_fetch = false\n",
+            std::fs::read_to_string(env.data.join("config.toml")).unwrap_or_default()
+        ),
+    )
+    .unwrap();
+    let mut m = Mcp::start(&env);
+    let (_, err) = m.call("get_observations", json!({"ids": [edit]}));
+    assert!(!err);
+    assert_eq!(dates(edit), r#"["2000-01-01"]"#, "off by config");
+}

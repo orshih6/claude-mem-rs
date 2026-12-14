@@ -245,6 +245,15 @@ pub struct ContextConfig {
     pub semantic_inject: bool,
     /// A one-line `systemMessage` banner at session start.
     pub banner: bool,
+    /// ACT-R reinforcement weight for the session-start selection
+    /// (claude-mem: `CLAUDE_MEM_REINFORCE_ALPHA`). 0 is off: the N newest
+    /// observations. Above 0, older observations that keep being re-confirmed
+    /// can take the place of newer ones (`cmr_storage::reinforce`).
+    pub reinforce_alpha: f64,
+    /// Count an observation as re-confirmed when Claude fetches it with
+    /// `get_observations`. Not in claude-mem, which re-confirms only on a
+    /// duplicate write. Being shown in context never counts.
+    pub reinforce_on_fetch: bool,
 }
 
 impl Default for ContextConfig {
@@ -259,6 +268,8 @@ impl Default for ContextConfig {
             file_context: true,
             semantic_inject: false,
             banner: true,
+            reinforce_alpha: 0.0,
+            reinforce_on_fetch: true,
         }
     }
 }
@@ -377,6 +388,12 @@ impl Config {
                     p.kind
                 )));
             }
+        }
+        let alpha = self.context.reinforce_alpha;
+        if !alpha.is_finite() || alpha < 0.0 {
+            return Err(ConfigError::Invalid(format!(
+                "context.reinforce_alpha must be a number of 0 or more, not {alpha}"
+            )));
         }
         if self.queue.concurrency == 0 {
             return Err(ConfigError::Invalid(

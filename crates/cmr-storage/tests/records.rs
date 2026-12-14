@@ -573,3 +573,44 @@ fn transaction_rolls_back_on_error() {
         0
     );
 }
+
+/// A new row is seeded with its creation day; an exact duplicate on a later
+/// day re-confirms it, a second one that day does not, and the history keeps
+/// the last ten days (claude-mem's persist.ts and strength.ts).
+#[test]
+fn duplicates_reinforce_the_stored_row() {
+    let store = Store::open_in_memory().unwrap();
+    let db = store.db();
+    let s = session(&db, "c1", "shop");
+    let day = 86_400_000_i64;
+    let t0 = 1_780_000_000_000_i64; // 2026-05-28
+    let mut new = observation(&s, "Login timeout fixed", "Raised the timeout.");
+    new.created_at_epoch = Some(t0);
+    let first = db.insert_observation(&new).unwrap();
+    assert!(first.inserted);
+    let row = db.observation(first.id).unwrap().unwrap();
+    assert_eq!(row.reinforcement_dates, vec!["2026-05-28"]);
+
+    for k in 1..=12 {
+        new.created_at_epoch = Some(t0 + k * day);
+        let again = db.insert_observation(&new).unwrap();
+        assert_eq!((again.id, again.inserted), (first.id, false));
+    }
+    // Same day again: no change.
+    assert!(!db.reinforce_observation(first.id, t0 + 12 * day).unwrap());
+    let row = db.observation(first.id).unwrap().unwrap();
+    assert_eq!(row.reinforcement_dates.len(), 10);
+    assert_eq!(row.reinforcement_dates.first().unwrap(), "2026-05-31");
+    assert_eq!(row.reinforcement_dates.last().unwrap(), "2026-06-09");
+    let last: String = db
+        .connection()
+        .query_row(
+            "SELECT last_reinforced FROM observations WHERE id = ?1",
+            [first.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(last, "2026-06-09");
+    // A missing row is not an error.
+    assert!(!db.reinforce_observation(999_999, t0).unwrap());
+}

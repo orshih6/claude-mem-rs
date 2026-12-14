@@ -87,6 +87,19 @@ pub struct Observation {
     pub occurrence_count: i64,
     pub relevance_count: i64,
     pub created_at_epoch: i64,
+    /// ACT-R reinforcement history: UTC days the row was re-confirmed
+    /// (see `reinforce`). Empty for rows written before migration 3.
+    #[serde(default)]
+    pub reinforcement_dates: Vec<String>,
+}
+
+impl crate::reinforce::Rankable for Observation {
+    fn created_at_epoch(&self) -> i64 {
+        self.created_at_epoch
+    }
+    fn reinforcement_dates(&self) -> &[String] {
+        &self.reinforcement_dates
+    }
 }
 
 #[derive(Debug, Clone, Default)]
