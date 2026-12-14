@@ -42,6 +42,7 @@ behind every decision, is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Kept** | The `code` mode, the observer prompts and the XML output format | Same quality of observations from the same models |
 | **Kept** | MCP tools `search`, `timeline`, `get_observations`, `get_tool_uses`, `save_memory`, `session_start_context`, `important_workflow`, with claude-mem's text formats; the `mem-search` skill | Prompts and habits written for claude-mem keep working |
 | **Kept** | Hybrid ranking: SQLite FTS5 keyword search plus vectors, reciprocal rank fusion with k = 60, the 90-day vector window | Same search behaviour |
+| **Kept** | ACT-R reinforcement ranking of the session-start context (`context.reinforce_alpha`, off by default as in claude-mem); picks the same rows as claude-mem on the same data | Older observations that keep being re-confirmed can stay in the context |
 | **Kept** | Tag stripping (`<private>` and the rest), excluded projects, project naming with worktrees | Same privacy controls and project keys |
 | **Changed** | One static Rust binary instead of TypeScript on Bun, with an installer that downloads Bun and uv | Nothing to install at run time; small and fast |
 | **Changed** | Summaries come from your own `claude -p` by default (owner decision), a local OpenAI-compatible server, or no model (`none`) | No account or hosted API of ours; works with no model at all |
@@ -123,6 +124,25 @@ Each setting can be overridden by an environment variable named
 The data directory holds the database (`memory.db`), the worker's token
 (`token`, mode 0600), logs, and the embedding model if you fetch it. Use
 `--data-dir` or `CMR_DATA_DIR` to put it elsewhere.
+
+### Reinforcement ranking
+
+At session start cmr shows the newest observations (`context.observations`,
+50). With `context.reinforce_alpha` above 0 it ranks a wider pool instead,
+the way claude-mem does with `CLAUDE_MEM_REINFORCE_ALPHA`: the newest
+quarter always stays, and the other slots go to observations by ACT-R
+activation, so an old observation that keeps being re-confirmed can take the
+place of a newer one that was never seen again.
+
+```sh
+cmr config set context.reinforce_alpha 1     # 0 turns it off
+```
+
+An observation is re-confirmed when the same one is written again, and when
+Claude fetches it with `get_observations` (`context.reinforce_on_fetch`,
+default on; claude-mem counts only repeats). At most one re-confirmation a
+day counts, and the last ten days are kept. Details in
+[docs/DESIGN.md](docs/DESIGN.md) 4.11.
 
 ## Providers
 
