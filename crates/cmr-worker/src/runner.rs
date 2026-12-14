@@ -241,6 +241,7 @@ fn store_outcome(
                 if let Some(t) = &p.tool_use_id {
                     db.link_tool_events(session.id, std::slice::from_ref(t), id)?;
                 }
+                log(&format!("item {}: repeats memory #{id}", item.id));
             }
         }
         Outcome::Observed(Observed::Observations(list), by, _) => {
