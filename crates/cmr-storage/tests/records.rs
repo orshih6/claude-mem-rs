@@ -741,3 +741,36 @@ fn observation_names_are_indexed_when_stored_and_for_old_rows() {
     assert_eq!(db.index_missing_entities(10).unwrap(), 0);
     assert_eq!(links("oauth_token_file").len(), 1);
 }
+
+#[test]
+fn indexing_names_waits_for_another_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let store = Store::open(&path).unwrap();
+    let db = store.db();
+    let s = session(&db, "c1", "alpha");
+    db.insert_observation(&observation(&s, "Set oauth_token_file", "In config.rs."))
+        .unwrap();
+    store
+        .connection()
+        .execute_batch(
+            "DELETE FROM observation_entities; UPDATE observations SET entities_version = NULL;",
+        )
+        .unwrap();
+    // Another process takes the write lock, writes, and commits a moment
+    // later, while indexing has already started.
+    let other = Store::open(&path).unwrap();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let c = other.connection();
+        c.execute_batch("BEGIN IMMEDIATE; INSERT INTO kv (key, value) VALUES ('k', 'v');")
+            .unwrap();
+        locked_tx.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        c.execute_batch("COMMIT").unwrap();
+    });
+    locked_rx.recv().unwrap();
+    assert_eq!(db.index_missing_entities(10).unwrap(), 1);
+    writer.join().unwrap();
+    assert_eq!(db.count_missing_entities().unwrap(), 0);
+}

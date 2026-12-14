@@ -152,7 +152,12 @@ impl<'c> Db<'c> {
     /// autocommit mode, or as part of the caller's transaction otherwise.
     pub(crate) fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.conn.is_autocommit() {
-            let tx = self.conn.unchecked_transaction()?;
+            // BEGIN IMMEDIATE: take the write lock at once. A deferred
+            // transaction that reads first and another connection writes
+            // under fails at its first write with "database is locked"
+            // instead of waiting for the lock.
+            let tx =
+                rusqlite::Transaction::new_unchecked(self.conn, TransactionBehavior::Immediate)?;
             let out = f()?;
             tx.commit()?;
             Ok(out)

@@ -282,21 +282,37 @@ fn watched(
 
 /// Indexes the names of observations stored before the entity index
 /// existed (or by older rules), in small batches so hooks and runners keep
-/// getting the database, then ends. New rows are indexed when stored.
+/// getting the database, then ends. New rows are indexed when stored. A
+/// failed batch (another process holding the database) is tried again
+/// after a pause, up to 20 times in a row.
 async fn index_entities(state: Arc<WorkerState>) {
     const BATCH: usize = 200;
-    let shutdown = state.shutdown.subscribe();
+    const MAX_FAILURES: u32 = 20;
+    let mut shutdown = state.shutdown.subscribe();
     let mut done = 0;
+    let mut failures = 0;
     loop {
         if *shutdown.borrow() {
             break;
         }
         match runner::with_db(&state, |s| s.db().index_missing_entities(BATCH)).await {
             Ok(0) => break,
-            Ok(n) => done += n,
+            Ok(n) => {
+                done += n;
+                failures = 0;
+            }
             Err(e) => {
-                log(&format!("entities: indexing failed: {e}"));
-                break;
+                failures += 1;
+                if failures >= MAX_FAILURES {
+                    log(&format!(
+                        "entities: indexing failed {failures} times, stopping until the next start: {e}"
+                    ));
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = shutdown.changed() => {}
+                }
             }
         }
         tokio::task::yield_now().await;
