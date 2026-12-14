@@ -9,7 +9,8 @@ use crate::{
 const COLUMNS: &str = "o.id, o.memory_session_id, o.project, o.merged_into_project, o.type, o.title, \
      o.subtitle, o.narrative, o.text, o.facts, o.concepts, o.files_read, o.files_modified, \
      o.prompt_number, o.discovery_tokens, o.content_hash, o.generated_by, o.agent_type, o.agent_id, \
-     o.metadata, o.occurrence_count, o.relevance_count, o.created_at_epoch, o.reinforcement_dates";
+     o.metadata, o.occurrence_count, o.relevance_count, o.created_at_epoch, o.reinforcement_dates, \
+     o.expires_at";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Observation> {
     let metadata: Option<String> = r.get(19)?;
@@ -40,7 +41,22 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Observation> {
         reinforcement_dates: crate::reinforce::parse_dates(
             r.get::<_, Option<String>>(23)?.as_deref(),
         ),
+        expires_at: r.get(24)?,
     })
+}
+
+/// SQL that keeps observations whose expiry day is today (UTC) or later, or
+/// that never expire. `alias` is the observations table's alias.
+pub fn not_expired_sql(alias: &str) -> String {
+    format!("({alias}.expires_at IS NULL OR {alias}.expires_at >= date('now'))")
+}
+
+/// Checks an expiry date and returns it as `YYYY-MM-DD`.
+pub fn parse_expiry(text: &str) -> Result<String> {
+    let t = text.trim();
+    chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .map_err(|_| Error::Invalid(format!("expiry date {t:?} is not YYYY-MM-DD")))
 }
 
 /// The duplicate key for an observation. Same function as claude-mem's
@@ -94,6 +110,7 @@ impl Db<'_> {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let expires_at = new.expires_at.as_deref().map(parse_expiry).transpose()?;
         let created = new.created_at_epoch.unwrap_or_else(now_ms);
         // claude-mem seeds the history with the creation day; ranking skips
         // that day, so it only takes one of the ten slots, as there.
@@ -104,10 +121,11 @@ impl Db<'_> {
                 "INSERT INTO observations (memory_session_id, project, type, title, subtitle, narrative, text,
                     facts, concepts, files_read, files_modified, prompt_number, discovery_tokens, content_hash,
                     generated_by, agent_type, agent_id, metadata, created_at_epoch,
-                    reinforcement_dates, last_reinforced)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                    reinforcement_dates, last_reinforced, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                  ON CONFLICT (memory_session_id, content_hash)
-                 DO UPDATE SET occurrence_count = occurrence_count + 1
+                 DO UPDATE SET occurrence_count = occurrence_count + 1,
+                    expires_at = coalesce(excluded.expires_at, expires_at)
                  RETURNING id, occurrence_count",
                 params![
                     new.memory_session_id,
@@ -131,6 +149,7 @@ impl Db<'_> {
                     created,
                     seed,
                     seed_day,
+                    expires_at,
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
@@ -211,7 +230,8 @@ impl Db<'_> {
     }
 
     /// Newest observations in scope. `types` filters by observation type
-    /// when not empty. `before_epoch` pages backwards.
+    /// when not empty. `before_epoch` pages backwards. Expired rows are
+    /// included (the viewer and export show them).
     pub fn recent_observations(
         &self,
         scope: &ProjectScope,
@@ -219,9 +239,33 @@ impl Db<'_> {
         limit: usize,
         before_epoch: Option<i64>,
     ) -> Result<Vec<Observation>> {
+        self.recent_observations_where(scope, types, limit, before_epoch, false)
+    }
+
+    /// As [`Db::recent_observations`], without expired rows (for context).
+    pub fn recent_live_observations(
+        &self,
+        scope: &ProjectScope,
+        types: &[String],
+        limit: usize,
+    ) -> Result<Vec<Observation>> {
+        self.recent_observations_where(scope, types, limit, None, true)
+    }
+
+    fn recent_observations_where(
+        &self,
+        scope: &ProjectScope,
+        types: &[String],
+        limit: usize,
+        before_epoch: Option<i64>,
+        live: bool,
+    ) -> Result<Vec<Observation>> {
         let mut params: Vec<String> = Vec::new();
         let cond = scope.sql("o", true, &mut params);
         let mut sql = format!("SELECT {COLUMNS} FROM observations o WHERE {cond}");
+        if live {
+            sql.push_str(&format!(" AND {}", not_expired_sql("o")));
+        }
         if !types.is_empty() {
             sql.push_str(&format!(
                 " AND o.type IN ({})",
@@ -240,7 +284,8 @@ impl Db<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Observations that read or modified `path`, newest first.
+    /// Observations that read or modified `path`, newest first. Expired rows
+    /// are left out (this feeds the file context).
     pub fn observations_for_file(
         &self,
         scope: &ProjectScope,
@@ -249,9 +294,11 @@ impl Db<'_> {
     ) -> Result<Vec<Observation>> {
         let mut params: Vec<String> = vec![path.to_string()];
         let cond = scope.sql("o", true, &mut params);
+        let live = not_expired_sql("o");
         let sql = format!(
             "SELECT {COLUMNS} FROM observations o
              WHERE o.id IN (SELECT observation_id FROM observation_files WHERE path = ?1) AND {cond}
+               AND {live}
              ORDER BY o.created_at_epoch DESC, o.id DESC LIMIT {limit}"
         );
         let mut stmt = self.conn.prepare(&sql)?;
@@ -281,6 +328,16 @@ impl Db<'_> {
             }
             Ok(())
         })
+    }
+
+    /// Sets (or with `None` clears) an observation's expiry day. Returns
+    /// false when there is no such row.
+    pub fn set_observation_expiry(&self, id: i64, expires_at: Option<&str>) -> Result<bool> {
+        let day = expires_at.map(parse_expiry).transpose()?;
+        Ok(self.conn.execute(
+            "UPDATE observations SET expires_at = ?2 WHERE id = ?1",
+            params![id, day],
+        )? == 1)
     }
 
     /// Records a re-confirmation of an observation on the UTC day of `at_ms`

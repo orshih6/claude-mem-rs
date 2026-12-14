@@ -12,6 +12,7 @@ use cmr_providers::{Observed, ProviderError, Summarized};
 use cmr_storage::{
     now_ms, NewObservation, NewSummary, RetryPolicy, Session, Store, WorkItem, WorkKind,
 };
+use futures_util::FutureExt;
 
 use crate::{log, WorkerState};
 
@@ -81,7 +82,12 @@ pub async fn run_loop(state: Arc<WorkerState>, n: usize) {
         state.busy.fetch_add(1, Ordering::SeqCst);
         let id = item.id;
         // Work on the item while renewing its lease; stop on shutdown.
-        let mut work = Box::pin(process(&state, &item, &owner));
+        // A panic while processing fails this item (it counts as an
+        // attempt) instead of ending the runner: on 2026-12-04 one bad item
+        // stopped every runner while the worker still answered, and the
+        // whole queue expired unprocessed.
+        let mut work =
+            Box::pin(std::panic::AssertUnwindSafe(process(&state, &item, &owner)).catch_unwind());
         let mut renew = tokio::time::interval(Duration::from_millis((lease_ms / 3) as u64));
         renew.tick().await;
         let finished = loop {
@@ -98,6 +104,16 @@ pub async fn run_loop(state: Arc<WorkerState>, n: usize) {
                 }
             }
         };
+        if let Some(Err(p)) = &finished {
+            let msg = format!("panic: {}", cmr_core::panic_message(p.as_ref()));
+            log(&format!("item {id}: {msg}"));
+            let o = owner.clone();
+            let policy = state.retry_policy();
+            let _ = with_db(&state, move |s| {
+                s.db().fail_work(id, &o, &msg, now_ms(), &policy)
+            })
+            .await;
+        }
         if finished.is_none() {
             // Shutting down mid-item: give it back without counting an
             // attempt. A provider child is dropped with `work`, which kills it.
@@ -139,6 +155,14 @@ async fn process(state: &Arc<WorkerState>, item: &WorkItem, owner: &str) {
         })
         .await;
         return;
+    }
+    // Tests only (debug builds): panic on one tool, to check that a panic
+    // fails its item and the runner goes on.
+    #[cfg(debug_assertions)]
+    if let Ok(tool) = std::env::var("CMR_TEST_PANIC_ON_TOOL") {
+        if item.payload.get("tool_name").and_then(|v| v.as_str()) == Some(tool.as_str()) {
+            panic!("test panic on {tool}");
+        }
     }
     let result = match item.kind {
         WorkKind::Observation => observe(state, item, &session).await,
@@ -236,6 +260,7 @@ fn store_outcome(
                     } else {
                         now_ms()
                     }),
+                    expires_at: None,
                 })?;
                 if let Some(t) = &p.tool_use_id {
                     db.link_tool_events(session.id, std::slice::from_ref(t), stored.id)?;

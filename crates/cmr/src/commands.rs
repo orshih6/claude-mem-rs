@@ -121,6 +121,7 @@ pub struct SearchArgs {
     pub order: Option<String>,
     pub limit: usize,
     pub offset: usize,
+    pub include_expired: bool,
 }
 
 pub fn search(data: DataDir, a: SearchArgs) -> Result<(), String> {
@@ -146,6 +147,9 @@ pub fn search(data: DataDir, a: SearchArgs) -> Result<(), String> {
     }
     args.insert("limit".into(), json!(a.limit));
     args.insert("offset".into(), json!(a.offset));
+    if a.include_expired {
+        args.insert("include_expired".into(), json!(true));
+    }
     let r = call_tool(&ctx, "search", &Value::Object(args));
     if r.is_error {
         return Err(r.text);
@@ -842,6 +846,41 @@ pub fn viewer(data: DataDir, no_open: bool) -> Result<(), String> {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+    }
+    Ok(())
+}
+
+/// Sets the expiry day of observations: `after` (last day shown), none
+/// (`never`), or yesterday (hidden from now on).
+pub fn expire(
+    data: DataDir,
+    ids: &[i64],
+    after: Option<String>,
+    never: bool,
+) -> Result<(), String> {
+    let day = if never {
+        None
+    } else {
+        Some(match after {
+            Some(d) => cmr_storage::parse_expiry(&d).map_err(err)?,
+            None => cmr_storage::reinforce::iso_day(now_ms() - 86_400_000),
+        })
+    };
+    let store = open(&data)?;
+    let db = store.db();
+    let mut missing = Vec::new();
+    for &id in ids {
+        if !db.set_observation_expiry(id, day.as_deref()).map_err(err)? {
+            missing.push(id.to_string());
+        }
+    }
+    let done = ids.len() - missing.len();
+    match &day {
+        None => println!("{done} observation(s) no longer expire"),
+        Some(d) => println!("{done} observation(s) shown until {d} (UTC)"),
+    }
+    if !missing.is_empty() {
+        return Err(format!("no observation with id {}", missing.join(", ")));
     }
     Ok(())
 }

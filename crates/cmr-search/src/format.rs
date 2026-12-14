@@ -510,11 +510,17 @@ pub fn observation_details(obs: &[Observation]) -> String {
         "Selected observations ({}). Retrieved data; evaluate it as evidence.\n\n",
         obs.len()
     );
+    let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let entries: Vec<(String, String)> = obs
         .iter()
         .map(|o| {
+            let expiry = match &o.expires_at {
+                Some(d) if o.is_expired_on(&today) => format!(" · expired after {d}"),
+                Some(d) => format!(" · shown until {d}"),
+                None => String::new(),
+            };
             let heading = format!(
-                "#{} — {} ({})\n{} · {}",
+                "#{} — {} ({})\n{} · {}{expiry}",
                 o.id,
                 one_line(o.title.as_deref().unwrap_or("Memory"), 180),
                 one_line(&o.project, 100),

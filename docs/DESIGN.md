@@ -230,13 +230,13 @@ tables. Decisions:
 | claude-mem table | What it holds | Decision |
 |---|---|---|
 | `sdk_sessions` | One row per agent session: `content_session_id` (agent's id), `memory_session_id`, project, platform, first prompt, status, prompt counter, cwd | **Keep** as `sessions`. `memory_session_id` is always set (claude-mem fills it later from the SDK). |
-| `observations` | The compressed records, plus sync, reinforcement and dedup columns | **Keep** as `observations` with the same content columns. Sync columns go to `extra` on import. Reinforcement columns (`reinforcement_dates`, `last_reinforced`) were added in migration 3 and are copied (4.11). |
+| `observations` | The compressed records, plus sync, reinforcement and dedup columns | **Keep** as `observations` with the same content columns. Sync columns go to `extra` on import. Reinforcement columns (`reinforcement_dates`, `last_reinforced`) were added in migration 3 and are copied (4.11). **Add** `expires_at` (migration 5, improvement 20); claude-mem has no such column, so imported rows never expire. |
 | `session_summaries` | Summaries | **Keep** as `summaries`. |
 | `user_prompts`, `private_prompt_turns` | Prompts; turns that were entirely private | **Keep**, merged into `user_prompts` with an `is_private` flag. |
 | `observation_files` | Path index | **Keep** with a `kind` (read or modified). |
 | `tool_uses`, `committed_observation_tool_uses` | Raw tool events and "already observed" marks | **Keep** `tool_events` (optional, off by default). The commit marks are replaced by the queue's dedup index. |
 | `pending_messages` | Legacy queue | **Change**: new `pending_work` table (3.4). |
-| `observations_fts`, `session_summaries_fts` | FTS5, unicode61, external content with triggers | **Keep**, same columns and tokenizer. **Add** `user_prompts_fts` (claude-mem searches prompts with LIKE). |
+| `observations_fts`, `session_summaries_fts` | FTS5, unicode61, external content with triggers | **Keep** the same columns. **Change** the tokenizer to `porter unicode61` (migration 4, improvement 19). **Add** `user_prompts_fts` (claude-mem searches prompts with LIKE). |
 | `deleted_content_sessions`, `deleted_memory_sessions` + triggers | Stop a deleted session from coming back through sync | **Drop** (no sync). Kept as legacy rows on import. |
 | `sync_*` (10 tables) | Cloud sync | **Drop** (3.16). |
 | `media_*` (7 tables), `observation_media_links` | Image capture and cloud upload | **Drop** (3.15). |
@@ -279,10 +279,10 @@ get_observations. Decisions:
 
 | Tool | Parameters (claude-mem) | Decision |
 |---|---|---|
-| `search` | `query`, `limit` (20), `project`, `type` (`observations\|sessions\|prompts\|<obs type>`), `obs_type`, `dateStart`, `dateEnd`, `offset`, `orderBy` | **Keep** name, parameters and index format (`\| ID \| Time \| T \| Title \| Read \|` table, `S` and `P` ids). `deep`, `projectId`, `platformSource` dropped. |
+| `search` | `query`, `limit` (20), `project`, `type` (`observations\|sessions\|prompts\|<obs type>`), `obs_type`, `dateStart`, `dateEnd`, `offset`, `orderBy` | **Keep** name, parameters and index format (`\| ID \| Time \| T \| Title \| Read \|` table, `S` and `P` ids). `deep`, `projectId`, `platformSource` dropped. **Add** `include_expired` (improvement 20). |
 | `timeline` | `anchor` (id, `S<id>` or ISO time), `query`, `depth_before`, `depth_after`, `project` | **Keep**. |
 | `get_observations` | `ids` (up to 100), `orderBy`, `limit`, `project` | **Keep**. |
-| `save_memory` | `text`, `title`, `project`, `metadata` | **Keep**. |
+| `save_memory` | `text`, `title`, `project`, `metadata` | **Keep**. **Add** `expires_at` (improvement 20). |
 | `important_workflow` | none: help text | **Keep**. |
 | `get_tool_uses` | `ids`, `limit`, `project` | **Keep**, only when raw capture is on. |
 | `session_start_context` | `project`, `full` | **Keep**. |
@@ -834,6 +834,14 @@ Worker:
   `lease_secs` while a provider works. On shutdown an item in progress is
   released and its provider future is dropped, which kills a `claude -p`
   child (`kill_on_drop`).
+- A panic while an item is processed fails that item (it counts as an
+  attempt, and `last_error` is `panic: ...`). The runner goes on with the
+  next item. If a runner or the embedder loop still panics, the worker logs
+  it and stops, so the next hook starts a fresh one. Before this, one item
+  panicked every runner on 2026-12-04 (a string cut inside a character at
+  byte 256). The worker kept answering, so hooks only nudged it, and about
+  4,400 items expired unprocessed two days later. `cmr queue retry` puts
+  such items back with a new age.
 - Idle exit: `idle_exit_secs` (seconds, so tests can use 1; the design said
   minutes) with no open queue items and no nudges, events or context
   requests. Status and health calls do not keep the worker alive.
@@ -1406,6 +1414,8 @@ Each one is a stated change in behaviour.
 | 16 | Deletes really delete | Rows, FTS entries, vectors and `kv` marks go together; `secure_delete`, and after a project or full delete `VACUUM` and a WAL checkpoint, so the text is gone from disk (4.9). |
 | 17 | Filters that apply | A concept or type filter no longer returns unfiltered summaries and prompts (4.9). |
 | 18 | Reinforcement that happens | claude-mem re-confirms an observation only on a duplicate write, and its cross-session duplicate check is off by default, so with defaults its ACT-R ranking has almost nothing to rank by. cmr also counts a `get_observations` fetch (4.11). |
+| 19 | Keyword search matches word forms | FTS5's `porter` stemmer on top of `unicode61` (migration 4): "migrations" finds "migration", "failed" finds "failing". claude-mem's plain `unicode61` needs the exact form. Only English (ASCII) words are stemmed; Cyrillic and other scripts match as before. The any-word fallback looks up how common a word is by its stem. mem0 stems for its BM25 leg too. |
+| 20 | Memories can expire | Like mem0's `expiration_date`. An observation may carry `expires_at`, the last UTC day (`YYYY-MM-DD`) it is shown. After that day it leaves search (every mode), the session-start context and the file context. It stays stored and is still shown by id (`get_observations` marks it), in the timeline, the viewer and exports. `search` takes `include_expired`. Set it with `save_memory`'s `expires_at` or `cmr expire <ids> [--after DATE \| --never]` (no date hides it at once). A repeat of a note with a date sets the date; a repeat without one keeps it. For facts that stop being true, such as a deploy freeze or a temporary workaround. |
 
 ## 6. Test plan
 

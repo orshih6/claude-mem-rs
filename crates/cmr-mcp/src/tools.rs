@@ -235,7 +235,8 @@ pub fn definitions() -> Vec<Value> {
                     "dateStart": {"type": "string", "description": "Start date filter (ISO)"},
                     "dateEnd": {"type": "string", "description": "End date filter (ISO)"},
                     "offset": {"type": "number", "description": "Pagination offset"},
-                    "orderBy": {"type": "string", "description": "Sort order: date_desc or date_asc"}
+                    "orderBy": {"type": "string", "description": "Sort order: date_desc or date_asc"},
+                    "include_expired": {"type": "boolean", "description": "Also find observations past their expiry date (default false)"}
                 },
                 "additionalProperties": true
             },
@@ -298,7 +299,8 @@ pub fn definitions() -> Vec<Value> {
                     "text": {"type": "string", "description": "Durable memory text."},
                     "title": {"type": "string", "description": "Concise searchable title."},
                     "project": {"type": "string", "description": "Project name (e.g. repository folder name), not a filesystem path; defaults to the active checkout."},
-                    "metadata": {"type": "object", "additionalProperties": true, "description": "Optional provenance or source metadata."}
+                    "metadata": {"type": "object", "additionalProperties": true, "description": "Optional provenance or source metadata."},
+                    "expires_at": {"type": "string", "description": "Optional last day (YYYY-MM-DD, UTC) the note is shown in search and session context, for facts that stop being true (a freeze, a temporary workaround). Omit for a note that does not expire."}
                 },
                 "required": ["text"],
                 "additionalProperties": false
@@ -412,6 +414,7 @@ pub fn search_request(
     if let Some(s) = str_arg(args, &["dateEnd", "date_end", "date_to"]) {
         filters.date_end = Some(cmr_search::filters::parse_date_bound(&s, true)?);
     }
+    filters.include_expired = bool_arg(args, "include_expired");
     let order = match str_arg(args, &["orderBy"]) {
         Some(o) => OrderBy::parse(&o).ok_or_else(|| {
             format!("orderBy must be relevance, date_desc or date_asc, not {o:?}")
@@ -776,6 +779,17 @@ fn save_memory(ctx: &ToolContext, args: &Map<String, Value>) -> Result<ToolResul
         .get("metadata")
         .filter(|m| m.is_object())
         .map(|m| ctx.redactor.clean_json(m));
+    let expires_at = match str_arg(args, &["expires_at", "expiresAt", "expiration_date"]) {
+        Some(d) => match cmr_storage::parse_expiry(&d) {
+            Ok(d) => Some(d),
+            Err(_) => {
+                return Ok(ToolResult::err(format!(
+                    "Not saved: expires_at must be a date as YYYY-MM-DD, not {d:?}."
+                )))
+            }
+        },
+        None => None,
+    };
     let store = ctx.store()?;
     let db = store.db();
     let (session, _) = db
@@ -797,10 +811,14 @@ fn save_memory(ctx: &ToolContext, args: &Map<String, Value>) -> Result<ToolResul
             narrative: Some(text),
             generated_by: Some("manual".into()),
             metadata,
+            expires_at: expires_at.clone(),
             ..Default::default()
         })
         .map_err(|e| e.to_string())?;
     let mut out = format!("Saved memory #{}: {title}. Project: {project}.", stored.id);
+    if let Some(d) = &expires_at {
+        out.push_str(&format!(" Shown until {d} (UTC)."));
+    }
     if !stored.inserted {
         out.push_str(" Matched an existing note; counted as a repeat.");
     }

@@ -53,7 +53,7 @@ pub fn truncate_prompt_text(raw: &str, max_chars: usize) -> String {
 const ELIDED: &str = "image data withheld from the observer";
 
 fn is_data_url(s: &str) -> bool {
-    s.len() >= 5 && s[..5].eq_ignore_ascii_case("data:")
+    s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
 }
 
 /// Replaces image payloads (Anthropic, Claude Read, MCP and OpenAI content
@@ -142,7 +142,8 @@ fn elide_data_image_url(s: &str) -> String {
     if s.len() < 1024 {
         return s.to_string();
     }
-    let head = &s[..s.len().min(256)];
+    // Cut on a character boundary: byte 256 may fall inside a character.
+    let head = &s[..s.floor_char_boundary(256)];
     let lower = head.to_ascii_lowercase();
     if !lower.starts_with("data:image/") {
         return s.to_string();
@@ -362,6 +363,29 @@ mod tests {
         assert!(!text.contains(&big));
         assert!(text.contains("keep"));
         assert!(text.contains("data:image/jpeg;base64,<elided 5000 bytes>"));
+    }
+
+    // A long string with a multi-byte character across byte 256 (here an en
+    // dash at 254..257) panicked the worker's runners on 2026-12-04, and the
+    // queue stood still until its items expired. Cyrillic across byte 5 hit
+    // the data URL check the same way.
+    #[test]
+    fn image_stripping_cuts_on_character_boundaries() {
+        let long = format!("{}\u{2013}{}", "a".repeat(254), "b".repeat(2000));
+        assert_eq!(
+            strip_image_payloads(&serde_json::json!(long)),
+            serde_json::json!(long)
+        );
+        let cyr = "Монгол".repeat(300);
+        assert_eq!(
+            strip_image_payloads(&serde_json::json!(cyr)),
+            serde_json::json!(cyr)
+        );
+        let v = serde_json::json!([
+            {"type": "image", "source": {"url": "Монгол"}},
+            {"type": "image_url", "image_url": {"url": "Монгол"}}
+        ]);
+        assert_eq!(strip_image_payloads(&v), v);
     }
 
     #[test]

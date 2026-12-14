@@ -58,6 +58,8 @@ behind every decision, is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Improved** | Secrets are redacted by default, in the hook, before anything is stored or sent to a model (claude-mem: off by default, in the worker) | A token in a tool output never reaches the database |
 | **Improved** | Every API route except health needs a token; the viewer uses an HttpOnly cookie; Origin and Host are checked | claude-mem's API trusts any local process or web page |
 | **Improved** | Per-project isolation is an API rule: every read takes a project scope, and an empty scope sees nothing | No accidental cross-project leaks |
+| **Improved** | Keyword search stems English words (FTS5 `porter`): "migrations" finds "migration" | Fewer misses on a different word form; other scripts match as before |
+| **Added** | Memories can expire: `save_memory`'s `expires_at` or `cmr expire`; after that day a memory leaves search and context but stays stored | For facts that stop being true, such as a deploy freeze |
 | **Improved** | Deletes remove rows, index entries and vectors, then compact the file | Deleted text is gone from disk |
 | **Improved** | No orphan or zombie processes: one lock per data directory, no long-lived children, idle exit on by default | claude-mem needs an orphan sweep and port reclaim |
 | **Improved** | Prompts are full-text searchable; concept and type filters really filter | claude-mem searched prompts with LIKE and ignored some filters for summaries |
@@ -190,7 +192,7 @@ the queue and any pause.
 ## Search
 
 Keyword search (SQLite FTS5) works out of the box, with nothing
-downloaded:
+downloaded. English words match in any form ("failing" finds "failed"):
 
 ```sh
 cmr search login timeout             # the index, as the MCP search tool shows it
@@ -215,6 +217,18 @@ In Claude Code, the MCP server `cmr mcp` offers the tools `search`,
 `timeline`, `get_observations`, `get_tool_uses`, `save_memory`,
 `session_start_context` and `important_workflow`, and the `mem-search`
 skill tells Claude to search in three steps.
+
+A memory can have a last day. After it, the memory is left out of search
+and of the session-start context, but it is kept and still shown by id:
+
+```sh
+cmr expire 12 --after 2026-12-31     # shown until the end of that UTC day
+cmr expire 12                        # hidden from now on
+cmr expire 12 --never                # shown again, without end
+cmr search freeze --include-expired  # find expired memories too
+```
+
+`save_memory` takes the same date as `expires_at`.
 
 ## The viewer
 

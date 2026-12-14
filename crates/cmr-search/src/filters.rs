@@ -3,7 +3,8 @@
 //! Filters follow claude-mem's `SessionSearch.buildFilterClause`: project
 //! scope (merged projects included), observation type, concepts (any of),
 //! files (substring of a read or modified path, `\` and `/` equal) and a
-//! date range on `created_at_epoch`.
+//! date range on `created_at_epoch`. Observations past their expiry day are
+//! left out unless asked for (cmr's own, like mem0's `show_expired`).
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use cmr_storage::{DocKind, ProjectScope};
@@ -70,6 +71,8 @@ pub struct Filters {
     /// Inclusive bounds, epoch milliseconds.
     pub date_start: Option<i64>,
     pub date_end: Option<i64>,
+    /// Also find observations past their expiry day (hidden by default).
+    pub include_expired: bool,
 }
 
 impl Filters {
@@ -81,6 +84,7 @@ impl Filters {
             files: Vec::new(),
             date_start: None,
             date_end: None,
+            include_expired: false,
         }
     }
 
@@ -119,6 +123,9 @@ impl Filters {
             }
         }
         params.extend(scope_params.into_iter().map(Value::Text));
+        if kind == DocKind::Observation && !self.include_expired {
+            conds.push(cmr_storage::not_expired_sql("t"));
+        }
         if kind == DocKind::Observation && !self.obs_types.is_empty() {
             conds.push(format!(
                 "t.type IN ({})",

@@ -434,3 +434,53 @@ fn get_observations_reinforces_what_it_returns() {
     assert!(!err);
     assert_eq!(dates(edit), r#"["2000-01-01"]"#, "off by config");
 }
+
+/// Expiry: a note past its last day leaves search but is still found on
+/// request and by id; `cmr expire` sets and clears it. (Context: cmr-core's
+/// `expired_rows_leave_the_context`.)
+#[test]
+fn expired_memories_leave_search() {
+    let env = common::filled("off");
+    let mut m = Mcp::start(&env);
+    let (text, err) = m.call(
+        "save_memory",
+        json!({"text": "Deploys are frozen for the audit.", "title": "Deploy freeze", "expires_at": "2020-01-31"}),
+    );
+    assert!(!err, "{text}");
+    assert!(text.ends_with("Shown until 2020-01-31 (UTC)."), "{text}");
+    let id = id_of(&env, "Deploy freeze");
+    let (text, err) = m.call(
+        "save_memory",
+        json!({"text": "x", "title": "Bad", "expires_at": "tomorrow"}),
+    );
+    assert!(err && text.contains("YYYY-MM-DD"), "{text}");
+
+    let (text, _) = m.call("search", json!({"query": "frozen audit"}));
+    assert!(!text.contains("Deploy freeze"), "{text}");
+    let (text, _) = m.call(
+        "search",
+        json!({"query": "frozen audit", "include_expired": true}),
+    );
+    assert!(text.contains("Deploy freeze"), "{text}");
+    let (text, _) = m.call("get_observations", json!({"ids": [id]}));
+    assert!(text.contains("expired after 2020-01-31"), "{text}");
+
+    // Cleared from the command line, it is found again.
+    let out = env.run(&["expire", &id.to_string(), "--never"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 observation(s) no longer expire"));
+    let (text, _) = m.call("search", json!({"query": "frozen audit"}));
+    assert!(text.contains("Deploy freeze"), "{text}");
+
+    // With no date it is hidden at once; a later day keeps it.
+    assert!(env.run(&["expire", &id.to_string()]).status.success());
+    let (text, _) = m.call("search", json!({"query": "frozen audit"}));
+    assert!(!text.contains("Deploy freeze"), "{text}");
+    let out = env.run(&["expire", &id.to_string(), "--after", "2999-01-01"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("shown until 2999-01-01"));
+    let (text, _) = m.call("get_observations", json!({"ids": [id]}));
+    assert!(text.contains("shown until 2999-01-01"), "{text}");
+    let out = env.run(&["expire", "999999"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("999999"));
+}
