@@ -17,7 +17,8 @@ use cmr_search::format::{
     bounded, observation_details, search_index, timeline_text, tool_uses_text,
     MAX_OBSERVATION_TEXT_BYTES, MAX_TEXT_BYTES, SHORTENED,
 };
-use cmr_search::models::load_embedder;
+use cmr_search::models::{load_embedder, load_reranker};
+use cmr_search::rerank::Reranker;
 use cmr_search::timeline::{items_around, MAX_DEPTH};
 use cmr_search::{
     Anchor, Categories, Embedder, Filters, OrderBy, SearchOptions, SearchRequest, Searcher,
@@ -72,6 +73,9 @@ pub struct ToolContext {
     embedder: OnceLock<Option<Arc<dyn Embedder>>>,
     /// Set by tests and the CLI to skip loading the model.
     embedder_override: Option<Option<Arc<dyn Embedder>>>,
+    reranker: OnceLock<Option<Arc<dyn Reranker>>>,
+    /// Set by the worker, which keeps one loaded.
+    reranker_override: Option<Option<Arc<dyn Reranker>>>,
 }
 
 impl ToolContext {
@@ -90,6 +94,8 @@ impl ToolContext {
             store: OnceLock::new(),
             embedder: OnceLock::new(),
             embedder_override: None,
+            reranker: OnceLock::new(),
+            reranker_override: None,
         })
     }
 
@@ -97,6 +103,22 @@ impl ToolContext {
     pub fn with_embedder(mut self, e: Option<Arc<dyn Embedder>>) -> Self {
         self.embedder_override = Some(e);
         self
+    }
+
+    /// Uses this reranker instead of the configured one (`None`: none).
+    pub fn with_reranker(mut self, r: Option<Arc<dyn Reranker>>) -> Self {
+        self.reranker_override = Some(r);
+        self
+    }
+
+    /// The reranker, loaded on first use, if its model was fetched.
+    pub fn reranker(&self) -> Option<Arc<dyn Reranker>> {
+        if let Some(o) = &self.reranker_override {
+            return o.clone();
+        }
+        self.reranker
+            .get_or_init(|| load_reranker(&self.data, &self.config.search).reranker)
+            .clone()
     }
 
     pub fn store(&self) -> Result<&Store, String> {
@@ -124,6 +146,7 @@ impl ToolContext {
             recency_days: self.config.search.recency_days,
             min_similarity: self.config.search.min_similarity,
             entity_boost: self.config.search.entity_boost,
+            rerank_candidates: self.config.search.rerank_candidates,
         }
     }
 
@@ -442,7 +465,9 @@ fn search(ctx: &ToolContext, args: &Map<String, Value>) -> Result<ToolResult, St
     let req = search_request(ctx, args)?;
     let store = ctx.store()?;
     let embedder = ctx.embedder();
+    let reranker = ctx.reranker();
     let mut searcher = Searcher::new(store.db(), embedder.as_deref());
+    searcher.reranker = reranker.as_deref();
     searcher.options = ctx.search_options();
     let res = searcher.search(&req)?;
     let text = search_index(
@@ -539,7 +564,9 @@ fn timeline(ctx: &ToolContext, args: &Map<String, Value>) -> Result<ToolResult, 
     let db = store.db();
     let (anchor, epoch) = if let Some(q) = &query {
         let embedder = ctx.embedder();
+        let reranker = ctx.reranker();
         let mut searcher = Searcher::new(db, embedder.as_deref());
+        searcher.reranker = reranker.as_deref();
         searcher.options = ctx.search_options();
         let mut req = SearchRequest::new(Some(q.clone()), Filters::new(scope.clone()));
         req.categories = Categories {

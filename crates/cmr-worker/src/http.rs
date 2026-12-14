@@ -266,8 +266,10 @@ async fn mcp(State(state): State<Arc<WorkerState>>, Json(body): Json<McpBody>) -
     let st = state.clone();
     let r = tokio::task::spawn_blocking(move || -> Result<Option<Value>, String> {
         let embedder = st.query_embedder();
+        let reranker = st.query_reranker();
         let mut ctx = cmr_mcp::ToolContext::load(st.data.clone(), PathBuf::from(body.cwd))?
-            .with_embedder(embedder);
+            .with_embedder(embedder)
+            .with_reranker(reranker);
         ctx.project_override =
             RemoteHints::from_json(&json!({ "project": body.project })).and_then(|h| h.project);
         Ok(cmr_mcp::handle(&ctx, &body.message))
@@ -451,12 +453,15 @@ async fn v_search(State(state): State<Arc<WorkerState>>, Query(q): Query<ListQue
         recency_days: state.config.search.recency_days,
         min_similarity: state.config.search.min_similarity,
         entity_boost: state.config.search.entity_boost,
+        rerank_candidates: state.config.search.rerank_candidates,
     };
     read_json(&state, move |s| {
         let embedder = st.query_embedder();
+        let reranker = st.query_reranker();
         cmr_viewer::search(
             s,
             embedder.as_deref(),
+            reranker.as_deref(),
             options,
             &text,
             q.project.as_deref(),

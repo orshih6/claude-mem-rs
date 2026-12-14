@@ -178,12 +178,14 @@ pub fn record(store: &Store, id: &str) -> R<Option<Value>> {
 pub fn search(
     store: &Store,
     embedder: Option<&dyn Embedder>,
+    reranker: Option<&dyn cmr_search::rerank::Reranker>,
     options: SearchOptions,
     query: &str,
     project: Option<&str>,
     limit: usize,
 ) -> R<Value> {
     let mut s = Searcher::new(store.db(), embedder);
+    s.reranker = reranker;
     s.options = options;
     let mut req = SearchRequest::new(Some(query.to_string()), Filters::new(scope(project)));
     req.limit = limit.clamp(1, 100);

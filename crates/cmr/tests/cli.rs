@@ -132,7 +132,11 @@ fn reading_commands_with_no_model() {
 
     let s = out(&env, &["models", "list"]);
     assert!(
-        s.contains("all-MiniLM-L6-v2\tApache-2.0\t384 dims\tnot fetched"),
+        s.contains("all-MiniLM-L6-v2\tembedder\tApache-2.0\tnot fetched"),
+        "{s}"
+    );
+    assert!(
+        s.contains("ms-marco-MiniLM-L6-v2\treranker\tApache-2.0\tnot fetched"),
         "{s}"
     );
     let s = out(&env, &["worker", "logs", "-n", "5"]);

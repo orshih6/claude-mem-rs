@@ -248,8 +248,9 @@ enum DeleteCmd {
 enum ModelsCmd {
     /// Known models and whether they are fetched.
     List,
-    /// Download a model (default: search.model) from its source, checked
-    /// against pinned SHA-256 hashes. The only command that downloads.
+    /// Download a model (default: search.model; the optional reranker is
+    /// ms-marco-MiniLM-L6-v2) from its source, checked against pinned
+    /// SHA-256 hashes. The only command that downloads.
     Fetch { name: Option<String> },
     /// Re-check the fetched files' hashes.
     Verify { name: Option<String> },
@@ -793,6 +794,11 @@ model = "all-MiniLM-L6-v2"
 recency_days = 90               # vector hits older than this need a date filter
 min_similarity = 0.25
 entity_boost = 0.5              # lift memories naming the same files or code; 0 = off
+# Optional second model that rereads the best candidates with the query:
+# `cmr models fetch ms-marco-MiniLM-L6-v2` (Apache-2.0, ~90 MB).
+reranker = "auto"               # auto (use it when fetched), onnx, off
+rerank_model = "ms-marco-MiniLM-L6-v2"
+rerank_candidates = 20          # how many it reads; 0 = off
 
 [worker]
 bind = "127.0.0.1"
@@ -871,7 +877,11 @@ fn doctor(data: DataDir) -> Result<(), String> {
     if let Ok(store) = Store::open(data.db_path()) {
         println!("{}", commands::search_line(&data, &cfg, &store));
     }
-    if let Some(spec) = cmr_search::models::spec(&cfg.search.model) {
+    let used = [
+        cmr_search::models::spec(&cfg.search.model),
+        cmr_search::models::spec(&cfg.search.rerank_model),
+    ];
+    for spec in used.into_iter().flatten() {
         if cmr_search::models::is_installed(&data, spec) {
             match cmr_search::models::verify(&data, spec) {
                 Ok(()) => println!("model {}: files match their pinned hashes", spec.name),

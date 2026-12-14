@@ -11,6 +11,7 @@ pub mod keyword;
 pub mod models;
 #[cfg(feature = "onnx")]
 pub mod onnx;
+pub mod rerank;
 pub mod timeline;
 pub mod tokenizer;
 

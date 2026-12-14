@@ -61,6 +61,7 @@ behind every decision, is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Improved** | Keyword search stems English words (FTS5 `porter`): "migrations" finds "migration" | Fewer misses on a different word form; other scripts match as before |
 | **Improved** | A repeat from an earlier session re-confirms the old memory instead of saving a near-copy (`observer.similar_memories`) | Less noise in search and context; claude-mem stores the same fact again every session |
 | **Improved** | Search lifts memories that name the same file, code name or proper name as the query (mem0's entity boost, `search.entity_boost`) | "prompts.rs panic" finds the edit to `prompts.rs`; plain questions rank as before |
+| **Added** | An optional local reranker (`cmr models fetch ms-marco-MiniLM-L6-v2`) rereads the best 20 results with the query, as mem0's reranker | Answers move up: "how is the linkedin session kept logged in" puts the memory that says how first |
 | **Added** | Memories can expire: `save_memory`'s `expires_at` or `cmr expire`; after that day a memory leaves search and context but stays stored | For facts that stop being true, such as a deploy freeze |
 | **Improved** | Deletes remove rows, index entries and vectors, then compact the file | Deleted text is gone from disk |
 | **Improved** | No orphan or zombie processes: one lock per data directory, no long-lived children, idle exit on by default | claude-mem needs an orphan sweep and port reclaim |
@@ -256,6 +257,21 @@ revision and checked against SHA-256 hashes, and runs in-process. The
 worker adds vectors to existing records in the background, and search
 then ranks keyword and vector matches together. This is the only command
 that downloads anything.
+
+A second model, a reranker, is optional too. It reads your query together
+with each of the 20 best results and moves the ones that answer it up, as
+mem0's reranker does. It never adds or drops a result.
+
+```sh
+cmr models fetch ms-marco-MiniLM-L6-v2   # Apache-2.0, about 90 MB
+```
+
+Search uses it from then on (restart the worker with `cmr worker restart`).
+It adds about 0.25 s to a search of observations and about 0.6 s to a search
+of every kind, once loaded. It was trained on English; its order is blended
+with the usual one, so other languages are not pushed down. To stop using
+it, set `search.reranker = "off"`; `search.rerank_candidates` sets how many
+results it reads.
 
 In Claude Code, the MCP server `cmr mcp` offers the tools `search`,
 `timeline`, `get_observations`, `get_tool_uses`, `save_memory`,

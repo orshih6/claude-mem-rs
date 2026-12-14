@@ -62,6 +62,40 @@ impl BertTokenizer {
         ids
     }
 
+    /// Word-piece ids of a text, without [CLS] and [SEP], at most `limit`.
+    fn pieces(&self, text: &str, limit: usize) -> Vec<i64> {
+        let mut ids = Vec::new();
+        'outer: for word in basic_tokens(text) {
+            for id in self.wordpiece(&word) {
+                if ids.len() >= limit {
+                    break 'outer;
+                }
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    /// A query and a passage as one input for a cross-encoder:
+    /// `[CLS] query [SEP] passage [SEP]`, cut to `max_len`. Returns the ids
+    /// and the token types (0 for the query part, 1 for the passage). The
+    /// query keeps at most half the room; the passage gets the rest.
+    pub fn encode_pair(&self, query: &str, passage: &str) -> (Vec<i64>, Vec<i64>) {
+        let room = self.max_len.saturating_sub(3);
+        let q = self.pieces(query, room / 2);
+        let p = self.pieces(passage, room - q.len());
+        let mut ids = Vec::with_capacity(q.len() + p.len() + 3);
+        ids.push(self.cls);
+        ids.extend(&q);
+        ids.push(self.sep);
+        let first = ids.len();
+        ids.extend(&p);
+        ids.push(self.sep);
+        let mut types = vec![0; first];
+        types.resize(ids.len(), 1);
+        (ids, types)
+    }
+
     fn wordpiece(&self, word: &str) -> Vec<i64> {
         let chars: Vec<char> = word.chars().collect();
         if chars.len() > MAX_WORD_CHARS {
@@ -183,5 +217,19 @@ mod tests {
     fn respects_max_len() {
         let t = BertTokenizer::from_vocab(VOCAB, 4).unwrap();
         assert_eq!(t.encode("the the the the"), vec![2, 4, 4, 3]);
+    }
+
+    #[test]
+    fn pairs_mark_the_passage_and_share_the_room() {
+        let t = BertTokenizer::from_vocab(VOCAB, 16).unwrap();
+        // [CLS] fix [SEP] the log ##in [SEP]
+        let (ids, types) = t.encode_pair("Fix", "the login");
+        assert_eq!(ids, vec![2, 10, 3, 4, 5, 6, 3]);
+        assert_eq!(types, vec![0, 0, 0, 1, 1, 1, 1]);
+        // A long query keeps at most half of the 13 free places.
+        let t = BertTokenizer::from_vocab(VOCAB, 16).unwrap();
+        let (ids, types) = t.encode_pair(&"the ".repeat(40), &"fix ".repeat(40));
+        assert_eq!(ids.len(), 16);
+        assert_eq!(types.iter().filter(|x| **x == 0).count(), 2 + 6);
     }
 }
