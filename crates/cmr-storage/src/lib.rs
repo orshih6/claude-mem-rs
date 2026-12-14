@@ -11,6 +11,7 @@
 
 mod delete;
 mod embeddings;
+pub mod entities;
 mod error;
 mod fts;
 pub mod import_map;

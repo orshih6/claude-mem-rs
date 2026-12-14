@@ -450,6 +450,7 @@ async fn v_search(State(state): State<Arc<WorkerState>>, Query(q): Query<ListQue
     let options = cmr_search::SearchOptions {
         recency_days: state.config.search.recency_days,
         min_similarity: state.config.search.min_similarity,
+        entity_boost: state.config.search.entity_boost,
     };
     read_json(&state, move |s| {
         let embedder = st.query_embedder();

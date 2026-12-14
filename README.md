@@ -60,6 +60,7 @@ behind every decision, is in [docs/DESIGN.md](docs/DESIGN.md).
 | **Improved** | Per-project isolation is an API rule: every read takes a project scope, and an empty scope sees nothing | No accidental cross-project leaks |
 | **Improved** | Keyword search stems English words (FTS5 `porter`): "migrations" finds "migration" | Fewer misses on a different word form; other scripts match as before |
 | **Improved** | A repeat from an earlier session re-confirms the old memory instead of saving a near-copy (`observer.similar_memories`) | Less noise in search and context; claude-mem stores the same fact again every session |
+| **Improved** | Search lifts memories that name the same file, code name or proper name as the query (mem0's entity boost, `search.entity_boost`) | "prompts.rs panic" finds the edit to `prompts.rs`; plain questions rank as before |
 | **Added** | Memories can expire: `save_memory`'s `expires_at` or `cmr expire`; after that day a memory leaves search and context but stays stored | For facts that stop being true, such as a deploy freeze |
 | **Improved** | Deletes remove rows, index entries and vectors, then compact the file | Deleted text is gone from disk |
 | **Improved** | No orphan or zombie processes: one lock per data directory, no long-lived children, idle exit on by default | claude-mem needs an orphan sweep and port reclaim |
@@ -159,6 +160,24 @@ still saved.
 [observer]
 similar_memories = 8   # how many to show; 0 turns the check off
 ```
+
+### Entity boost
+
+cmr notes the names each memory is about: file paths and file names, code
+names (`oauth_token_file`, `SearchRequest`, `cmr_search::Searcher`),
+acronyms, versions, proper names and short quoted terms. When a query names
+one of them, the memories that name it move up, as mem0 does. A name that
+many memories share lifts each of them less. It only reorders what search
+found; it never adds a result. Plain rules find the names, so no model is
+needed.
+
+```toml
+[search]
+entity_boost = 0.5   # 0 turns it off, 1 is the most
+```
+
+Older memories are indexed by the worker the first time it starts (about
+15,000 memories in under 5 seconds).
 
 ## Providers
 

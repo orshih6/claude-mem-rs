@@ -704,3 +704,40 @@ fn expired_observations_leave_context_but_stay_stored() {
         Some("2030-01-01")
     );
 }
+
+#[test]
+fn observation_names_are_indexed_when_stored_and_for_old_rows() {
+    let store = Store::open_in_memory().unwrap();
+    let db = store.db();
+    let s = session(&db, "c1", "alpha");
+    let id = db
+        .insert_observation(&observation(&s, "Set oauth_token_file", "In config.rs."))
+        .unwrap()
+        .id;
+    let links = |name: &str| {
+        db.entity_links(&[name.to_string()], &ProjectScope::one("alpha"))
+            .unwrap()
+    };
+    assert_eq!(
+        links("oauth_token_file"),
+        vec![("oauth_token_file".into(), id)]
+    );
+    assert_eq!(links("login.rs").len(), 1, "file names count");
+    assert!(db
+        .entity_links(&["oauth_token_file".into()], &ProjectScope::one("beta"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(db.count_missing_entities().unwrap(), 0);
+    // A row from before the index (or older rules) is picked up later.
+    store
+        .connection()
+        .execute_batch(
+            "DELETE FROM observation_entities; UPDATE observations SET entities_version = NULL;",
+        )
+        .unwrap();
+    assert!(links("oauth_token_file").is_empty());
+    assert_eq!(db.count_missing_entities().unwrap(), 1);
+    assert_eq!(db.index_missing_entities(10).unwrap(), 1);
+    assert_eq!(db.index_missing_entities(10).unwrap(), 0);
+    assert_eq!(links("oauth_token_file").len(), 1);
+}

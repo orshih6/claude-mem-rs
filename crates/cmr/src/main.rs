@@ -792,6 +792,7 @@ embedder = "auto"               # auto (use the model when fetched), onnx, off
 model = "all-MiniLM-L6-v2"
 recency_days = 90               # vector hits older than this need a date filter
 min_similarity = 0.25
+entity_boost = 0.5              # lift memories naming the same files or code; 0 = off
 
 [worker]
 bind = "127.0.0.1"
